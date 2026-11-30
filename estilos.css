@@ -841,7 +841,11 @@ div[style*="background: white"], div[style*="background:white"] { border-radius:
    ===================================================================== */
 @media (max-width: 600px) {
   .acceso-abono-movil.visible { display: flex; flex-direction: column; gap: 14px; }
-  .acceso-abono-movil.visible ~ div { height: 28vh !important; }
+  .acceso-abono-movil.visible ~ div { height: 18vh !important; }
+  .acceso-abono-movil button.acceso-transf {
+    background: linear-gradient(135deg, #4338ca, #6366f1);
+    box-shadow: 0 12px 28px rgba(79, 70, 229, 0.35);
+  }
   .acceso-abono-movil button.acceso-boveda {
     background: linear-gradient(135deg, #b45309, #f59e0b);
     box-shadow: 0 12px 28px rgba(217, 119, 6, 0.35);
@@ -959,4 +963,24 @@ div[style*="background: white"], div[style*="background:white"] { border-radius:
     box-shadow: 0 -8px 16px -12px rgba(15, 23, 42, 0.35);
   }
   div[data-modal="resumen-venta"] > div > div:last-child button { min-height: 56px; }
+}
+
+
+/* =====================================================================
+   📱 TRANSFERIR ENTRE CUENTAS EN CELULAR (modal de bancos.js)
+   Solo <= 600px: tablet y escritorio no cambian. Origen y destino van
+   uno debajo del otro, campos grandes y botones siempre a la vista.
+   ===================================================================== */
+@media (max-width: 600px) {
+  #modalTransferenciaCuentas { align-items: flex-end !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+  #modalTransferenciaCuentas > div {
+    width: 100% !important; max-width: 100% !important; box-sizing: border-box;
+    padding: 18px 16px calc(16px + env(safe-area-inset-bottom, 0px)) !important;
+    border-radius: 20px 20px 0 0 !important; max-height: 94vh; max-height: 94dvh; overflow-y: auto;
+  }
+  #modalTransferenciaCuentas > div > div[style*="grid"] { grid-template-columns: 1fr !important; gap: 12px !important; }
+  #modalTransferenciaCuentas select,
+  #modalTransferenciaCuentas input { min-height: 50px; font-size: 16px !important; box-sizing: border-box; }
+  #modalTransferenciaCuentas #cajaTransfMonto { font-size: 26px !important; min-height: 58px; }
+  #modalTransferenciaCuentas button { min-height: 54px; font-size: 16px !important; border-radius: 12px !important; }
 }
