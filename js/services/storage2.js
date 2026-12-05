@@ -577,6 +577,16 @@ const StorageService = {
     },
 
     // Actualiza cualquier variable global que tenga el mismo nombre de la tabla
+    // Observadores de escrituras LOCALES (hechas en este dispositivo): otros módulos se registran en
+    // window.__storageObservadores[tabla] sin tener que envolver set()/setInmediato(). No se llama
+    // con datos que llegan descargados de otro dispositivo, solo con lo que se escribe aquí.
+    _notificarCambioLocal(key) {
+        try {
+            const fn = window.__storageObservadores && window.__storageObservadores[key];
+            if (typeof fn === 'function') fn(key);
+        } catch (e) { console.warn('Observador de cambio local falló:', e); }
+    },
+
     _actualizarVariableGlobal(key, value) {
         window[key] = value;
     },
@@ -594,6 +604,10 @@ const StorageService = {
 
     async _marcarCambioRemoto(tabla, ts = Date.now()) {
         if (!window._firebaseActivo || !window._db) return;
+        // 💸 Si el aviso ya viajó (y se confirmó) dentro del lote de datos de _sincronizarTablaPorRegistro,
+        // no se vuelve a escribir: cada escritura de _syncStatus es 1 escritura + 1 lectura por cada
+        // dispositivo conectado. Con esto el costo queda igual que antes de mover el aviso al lote.
+        if (this._marcadoresEnLote && this._marcadoresEnLote.delete(String(tabla) + '|' + Number(ts))) return;
         try {
             // Recordamos los timestamps que escribimos NOSOTROS desde esta pestaña: cuando el
             // listener de _syncStatus nos devuelva ese mismo cambio, sabremos que no hace falta
@@ -603,11 +617,18 @@ const StorageService = {
             if (this._tsPropiosSync.size > 200) {
                 this._tsPropiosSync = new Set(Array.from(this._tsPropiosSync).slice(-100));
             }
-            await window._db.collection('posData').doc('_syncStatus').set({
+            // 🛡️ tablasTs guarda el último ts POR TABLA (merge anidado). _updatedAt/tabla solo
+            // guardan "lo último que alguien escribió" y, cuando una sola acción sube varias
+            // tablas casi a la vez (p. ej. corregir un abono), terminan en desorden: el otro
+            // dispositivo ignoraba el aviso de una tabla porque ya había visto un ts mayor de
+            // otra. Con tablasTs cada tabla se compara contra su propio último ts visto.
+            const estado = {
                 _updatedAt: ts,
                 tabla: tabla || '',
                 deviceId: this._idDispositivoSync()
-            }, { merge: true });
+            };
+            if (tabla) estado.tablasTs = { [tabla]: ts };
+            await window._db.collection('posData').doc('_syncStatus').set(estado, { merge: true });
         } catch (e) {
             console.warn('No se pudo marcar estado global de sincronizacion:', e);
         }
@@ -645,16 +666,43 @@ const StorageService = {
             compras: () => typeof renderCompras === 'function' && renderCompras(),
             abonosdirectos: () => typeof renderAbonosDirectos === 'function' && renderAbonosDirectos(),
             corte: () => typeof renderCorteCaja === 'function' && renderCorteCaja(),
-            'corte-caja': () => typeof renderCorteCaja === 'function' && renderCorteCaja()
+            'corte-caja': () => typeof renderCorteCaja === 'function' && renderCorteCaja(),
+            // 🔄 Pantallas de consulta que antes NO se redibujaban al llegar datos de otro dispositivo
+            // (se quedaban viejas hasta salir y volver a entrar). Redibujar usa solo datos que ya
+            // están descargados: no genera ninguna lectura ni escritura en Firebase. Las funciones
+            // leen sus propios filtros/selección del DOM, igual que cuando otros módulos las llaman.
+            inventario: () => typeof window.renderInventario === 'function' && window.renderInventario(),
+            'consulta-inventario': () => typeof window.renderConsultaInventario === 'function' && window.renderConsultaInventario(),
+            apartados: () => typeof window.renderApartados === 'function' && window.renderApartados(),
+            entregas: () => typeof window.renderEntregas === 'function' && window.renderEntregas(),
+            'cuentas-bancarias': () => typeof window.renderCuentasBancarias === 'function' && window.renderCuentasBancarias(),
+            cuentasporpagar: () => typeof window.renderCuentasPorPagar === 'function' && window.renderCuentasPorPagar()
         };
         const fn = renderers[actual];
         if (!fn) return false;
 
         const x = window.scrollX || 0;
         const y = window.scrollY || 0;
-        fn();
+        try { fn(); } catch (e) { console.warn('No se pudo redibujar la vista', actual, e); return false; }
         requestAnimationFrame(() => window.scrollTo(x, y));
         return true;
+    },
+
+    // 🛡️ Antes, si a los 12 s seguía habiendo interacción el refresco pendiente se descartaba
+    // sin reintentar: los datos ya estaban descargados pero la pantalla se quedaba vieja hasta
+    // cambiar de vista. Ahora se vuelve a programar mientras haya algo pendiente.
+    _programarRefrescoSuave() {
+        this._refrescoSuaveTimer = setTimeout(() => {
+            this._refrescoSuaveTimer = null;
+            const pendiente = this._refrescoSuavePendiente;
+            if (!pendiente) return;
+            if (this._hayInteraccionActiva()) {
+                this._programarRefrescoSuave();
+                return;
+            }
+            this._refrescoSuavePendiente = null;
+            this._renderVistaActualSuave(pendiente.actual);
+        }, 12000);
     },
 
     _refrescarVistaActualPostSync(opciones = {}) {
@@ -666,16 +714,7 @@ const StorageService = {
             const forzar = opciones?.forzar === true;
             if (!forzar && this._hayInteraccionActiva()) {
                 this._refrescoSuavePendiente = { actual, ts: Date.now() };
-                if (!this._refrescoSuaveTimer) {
-                    this._refrescoSuaveTimer = setTimeout(() => {
-                        this._refrescoSuaveTimer = null;
-                        const pendiente = this._refrescoSuavePendiente;
-                        if (!pendiente) return;
-                        if (this._hayInteraccionActiva()) return;
-                        this._renderVistaActualSuave(pendiente.actual);
-                        this._refrescoSuavePendiente = null;
-                    }, 12000);
-                }
+                if (!this._refrescoSuaveTimer) this._programarRefrescoSuave();
                 return;
             }
 
@@ -741,6 +780,60 @@ const StorageService = {
     // re-descarga de TODAS las tablas (miles de lecturas), lee UN solo documento (_syncStatus)
     // y solo si hay un cambio que este dispositivo no ha visto dispara la sincronización de
     // esa tabla. Máximo una verificación por minuto.
+    // Último ts visto POR TABLA (persistido). null = este dispositivo aún no tiene línea base.
+    _vistosPorTabla() {
+        if (this._cache._syncVistoPorTabla === undefined) {
+            let m = null;
+            try { m = JSON.parse(localStorage.getItem('_syncVistoPorTabla') || 'null'); } catch (e) {}
+            this._cache._syncVistoPorTabla = (m && typeof m === 'object' && !Array.isArray(m)) ? m : null;
+        }
+        return this._cache._syncVistoPorTabla;
+    },
+
+    _esTsPropio(ts) {
+        return !!(this._tsPropiosSync && this._tsPropiosSync.has(Number(ts)));
+    },
+
+    // Decide qué tablas hay que re-descargar a partir del documento _syncStatus. Lo comparten el
+    // listener en tiempo real y la verificación ligera, para que no puedan divergir.
+    _procesarEstadoSync(data, motivo = 'remoto', delay = 800) {
+        data = data || {};
+        const ts = Number(data._updatedAt || 0);
+        const mapa = (data.tablasTs && typeof data.tablasTs === 'object') ? data.tablasTs : null;
+        const vistoGlobal = Number(this._cache._syncStatusVisto || 0);
+        const solicitadas = new Set();
+
+        if (mapa) {
+            const previos = this._vistosPorTabla();
+            const nuevos = {};
+            Object.keys(mapa).forEach(t => { nuevos[t] = Number(mapa[t]) || 0; });
+            this._cache._syncVistoPorTabla = Object.assign({}, previos || {}, nuevos);
+            try { localStorage.setItem('_syncVistoPorTabla', JSON.stringify(this._cache._syncVistoPorTabla)); } catch (e) {}
+
+            // Primera vez con este esquema en este dispositivo: sirve de línea base (el
+            // arranque ya hace un syncAll completo), no dispara una re-descarga de todo.
+            if (previos) {
+                Object.keys(nuevos).forEach(t => {
+                    if (nuevos[t] > Number(previos[t] || 0) && !this._esTsPropio(nuevos[t])) solicitadas.add(t);
+                });
+            }
+        }
+
+        if (ts && ts > vistoGlobal) {
+            this._cache._syncStatusVisto = ts;
+            try { localStorage.setItem('_syncStatusVisto', String(ts)); } catch (e) {}
+            // Cliente con la versión anterior (no escribe tablasTs): su cambio solo viaja en
+            // _updatedAt/tabla. Si el mapa no lo refleja, se atiende por la vía anterior.
+            const reflejadoEnMapa = !!(mapa && data.tabla && Number(mapa[data.tabla]) === ts);
+            if (!reflejadoEnMapa && !this._esTsPropio(ts)) {
+                if (data.tabla) solicitadas.add(data.tabla);
+                else if (!mapa) { this.solicitarSyncRemoto(motivo, delay, null); return; }
+            }
+        }
+
+        solicitadas.forEach(t => this.solicitarSyncRemoto(`${motivo} ${t}`.trim(), delay, t));
+    },
+
     async verificarCambiosRemotosLigero(motivo = 'ligero') {
         if (!window._firebaseActivo || !window._db || !window._auth?.currentUser) return;
         const ahora = Date.now();
@@ -750,18 +843,7 @@ const StorageService = {
         try {
             const doc = await window._db.collection('posData').doc('_syncStatus').get({ source: 'server' });
             if (!doc.exists) return;
-            const data = doc.data() || {};
-            const ts = Number(data._updatedAt || 0);
-            const visto = Number(this._cache._syncStatusVisto || 0);
-            if (!ts || ts <= visto) return;
-
-            this._cache._syncStatusVisto = ts;
-            try { localStorage.setItem('_syncStatusVisto', String(ts)); } catch (e) {}
-
-            // Cambio hecho por esta misma pestaña: los datos locales ya están al día.
-            if (this._tsPropiosSync && this._tsPropiosSync.has(ts)) return;
-
-            this.solicitarSyncRemoto(`${motivo}: cambio remoto ${data.tabla || ''}`.trim(), 500, data.tabla || null);
+            this._procesarEstadoSync(doc.data() || {}, `${motivo}: cambio remoto`, 500);
         } catch (e) {
             console.warn('No se pudo verificar cambios remotos (ligero):', e);
         }
@@ -907,6 +989,7 @@ const StorageService = {
 
         // 2. Actualizar variable global dinámica
         this._actualizarVariableGlobal(key, value);
+        this._notificarCambioLocal(key);
         
         // 3. Guardado físico local (Inmediato)
         let dbPromise = Promise.resolve();
@@ -1103,6 +1186,7 @@ const StorageService = {
         value = this._ordenarCronologicoSiTieneFechas(key, value);
         this._cache[key] = value;
         this._actualizarVariableGlobal(key, value);
+        this._notificarCambioLocal(key);
 
         if (this._usandoLocalForage) {
             await localforage.setItem(key, value).catch(err => console.error("Error guardando local:", err));
@@ -1858,6 +1942,25 @@ const StorageService = {
             ...eliminaciones.map(clave => ({ tipo: 'delete', ref: coleccion.doc(clave) }))
         ];
 
+        // 🛡️ El aviso a los demás dispositivos viaja EN EL MISMO LOTE que los datos (atómico).
+        // Antes se escribía después, en otra operación (_marcarCambioRemoto): si el celular pasaba
+        // a segundo plano o se bloqueaba entre las dos, los datos llegaban a Firestore pero el
+        // aviso nunca, y la otra pantalla no se enteraba hasta reabrir la app. Se mantiene también
+        // el aviso posterior de _marcarCambioRemoto solo si el del lote NO se confirmó (ver
+        // _marcadoresEnLote): así nunca se escribe dos veces.
+        let opMarcador = null;
+        let marcadorConfirmado = false;
+        if (ts && tabla !== '_syncStatus') {
+            this._tsPropiosSync = this._tsPropiosSync || new Set();
+            this._tsPropiosSync.add(Number(ts));
+            opMarcador = {
+                tipo: 'merge',
+                ref: window._db.collection('posData').doc('_syncStatus'),
+                data: { _updatedAt: ts, tabla, deviceId: this._idDispositivoSync(), tablasTs: { [tabla]: ts } }
+            };
+            operaciones.push(opMarcador);
+        }
+
         const errores = [];
         const TAMANO_LOTE = 400; // margen bajo el limite de 500 operaciones por batch de Firestore
         for (let i = 0; i < operaciones.length; i += TAMANO_LOTE) {
@@ -1866,9 +1969,11 @@ const StorageService = {
                 const lote = window._db.batch();
                 grupo.forEach(op => {
                     if (op.tipo === 'set') lote.set(op.ref, op.data);
+                    else if (op.tipo === 'merge') lote.set(op.ref, op.data, { merge: true });
                     else lote.delete(op.ref);
                 });
                 await lote.commit();
+                if (opMarcador && grupo.includes(opMarcador)) marcadorConfirmado = true;
             } catch (e) {
                 // Si el lote completo falla (por ejemplo, un solo registro demasiado pesado o con
                 // datos invalidos), no perdemos los demas: reintentamos registro por registro para
@@ -1877,7 +1982,9 @@ const StorageService = {
                 for (const op of grupo) {
                     try {
                         if (op.tipo === 'set') await op.ref.set(op.data);
+                        else if (op.tipo === 'merge') await op.ref.set(op.data, { merge: true });
                         else await op.ref.delete();
+                        if (op === opMarcador) marcadorConfirmado = true;
                     } catch (e2) {
                         errores.push({ clave: op.ref.id, error: e2?.message || String(e2) });
                         console.error(`❌ "${tabla}" registro "${op.ref.id}" no se pudo sincronizar (se omite, el resto continúa):`, e2);
@@ -1889,6 +1996,13 @@ const StorageService = {
         // Documento marcador SIN el campo "data": así un cliente viejo que aun espere el formato
         // anterior no encuentra un arreglo gigante, y syncAll() sabe leer la subcoleccion.
         await docTabla.set({ _updatedAt: ts, _registroIndividual: true });
+
+        // El aviso quedó escrito en el lote: _marcarCambioRemoto(tabla, ts) lo reconoce y no repite.
+        if (marcadorConfirmado) {
+            this._marcadoresEnLote = this._marcadoresEnLote || new Set();
+            if (this._marcadoresEnLote.size > 200) this._marcadoresEnLote = new Set();
+            this._marcadoresEnLote.add(String(tabla) + '|' + Number(ts));
+        }
 
         const nuevoMapa = {};
         Object.entries(actualPorClave).forEach(([clave, v]) => { nuevoMapa[clave] = v.json; });
@@ -2212,23 +2326,11 @@ const StorageService = {
 
         this._syncStatusUnsubscribe = window._db.collection('posData').doc('_syncStatus').onSnapshot((doc) => {
             if (!doc.exists) return;
-            const data = doc.data() || {};
-            const ts = Number(data._updatedAt || 0);
-            const visto = Number(this._cache._syncStatusVisto || 0);
-            if (!ts || ts <= visto) return;
-
-            this._cache._syncStatusVisto = ts;
-            try { localStorage.setItem('_syncStatusVisto', String(ts)); } catch(e) {}
-
-            // Eco de una escritura hecha por ESTA pestaña: no hay nada nuevo que descargar.
+            // Ecos de escrituras de ESTA pestaña se descartan dentro de _procesarEstadoSync
             // (Chrome y la PWA abiertos a la vez son contextos distintos, así que el otro
-            // contexto sí sigue sincronizando el cambio.)
-            if (this._tsPropiosSync && this._tsPropiosSync.has(ts)) return;
-
-            // Tambien verificamos en el mismo dispositivo: puede haber Chrome y PWA abiertos a la vez.
-            // Pasamos la tabla que realmente cambió para no forzar la re-descarga completa de las
-            // demás (ver comentario en solicitarSyncRemoto).
-            this.solicitarSyncRemoto(`cambio remoto ${data.tabla || ''}`.trim(), 800, data.tabla || null);
+            // contexto sí sigue sincronizando el cambio). Solo se re-descargan las tablas que
+            // realmente cambiaron, cada una comparada contra su propio último ts visto.
+            this._procesarEstadoSync(doc.data() || {}, 'cambio remoto', 800);
         }, (err) => {
             console.warn('No se pudo escuchar cambios remotos de Firebase:', err);
         });
