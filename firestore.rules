@@ -83,11 +83,14 @@ service cloud.firestore {
       allow get: if signedIn() && (request.auth.uid == uid || isAdmin());
       allow list: if isAdmin();
 
-      // Compatibilidad con la app actual: al crear usuarios desde el cliente,
-      // Firebase Auth cambia la sesion al usuario recien creado y ese usuario
-      // guarda su propio perfil en /usuarios/{uid}.
-      allow create: if signedIn()
-        && request.auth.uid == uid
+      // 🛡️ SOLO un admin activo crea perfiles. Antes bastaba con tener sesión
+      // (cualquier cuenta nueva de correo/contraseña o incluso una sesión
+      // anónima, que catalogo.html y estado-cuenta usan) y escribir tu propio
+      // perfil con rol "vendedor": eso daba permiso de vendedor sobre casi todo
+      // posData a cualquiera que conociera la configuración pública de Firebase.
+      // auth.js (crearUsuarioFirebase) ahora crea la cuenta en una instancia
+      // secundaria y el perfil lo escribe la sesión del admin.
+      allow create: if isAdmin()
         && request.resource.data.keys().hasOnly([
           'nombre',
           'rol',
@@ -140,6 +143,18 @@ service cloud.firestore {
           || (activeUser() && (!tablaAdminOnly(tabla) || tablaVendedorSoloCrea(tabla)));
         allow delete: if isAdmin();
       }
+    }
+
+    // Estado de cuenta en línea para el cliente (estado-cuenta.html).
+    // Cada documento es la copia SANEADA de las cuentas de UN cliente y su ID es un código aleatorio
+    // de 192 bits que viaja en el enlace: quien tiene el código puede leer ese documento (get), pero
+    // nadie puede listar la colección ni adivinar códigos. La sesión anónima basta para leer, igual
+    // que catalogo.html. Solo usuarios activos (admin o vendedor) crean, actualizan o revocan
+    // (borran) el espejo.
+    match /estadosCuentaPublicos/{codigo} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create, update, delete: if activeUser();
     }
 
     match /pushTokens/{tokenId} {

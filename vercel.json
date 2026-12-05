@@ -3,6 +3,7 @@
     { "src": "/(manifest[^/]*\\.json|sw-cotizador\\.js|cobranza/manifest\\.json|cobranza/sw\\.js|cobranza/motor\\.js)", "headers": { "Cache-Control": "no-cache, must-revalidate" }, "continue": true },
     { "src": "/cobranza", "status": 308, "headers": { "Location": "/cobranza/" } },
     { "src": "/cobranza/", "dest": "/cobranza/index.html" },
+    { "src": "/estado-cuenta/?", "dest": "/estado-cuenta/index.html" },
     { "handle": "filesystem" },
     { "src": "/(.*)", "dest": "/index.html" }
   ]

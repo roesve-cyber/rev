@@ -703,26 +703,45 @@ function irA(vista) {
 // responde, se avisa claramente en vez de mostrar tasas que podrían ya no
 // ser las vigentes.
 // ============================================================================
-async function cargarDatosVivos() {
+// 🔄 opciones.silencioso = true: refresco automático al volver a la app. No muestra "Cargando…",
+// no toca la pantalla si nada cambió y, si falla o no hay red, se queda con lo que ya tiene
+// (sin avisos de error). Cuesta 3 lecturas de documento por refresco; ver refrescarAlVolver().
+let _ultimoRefrescoVivo = 0;       // última vez que se intentó leer (manual o automático)
+let _huellaDatosVivos = '';        // contenido de la última lectura, para saber si algo cambió
+let _refrescoVivoEnCurso = false;
+async function cargarDatosVivos(opciones) {
+  const silencioso = !!(opciones && opciones.silencioso === true);
+  if (_refrescoVivoEnCurso) return;
   const el = document.getElementById('estadoDatos');
-  el.className = 'estado-datos espera';
-  el.textContent = 'Cargando precios y tasas de crédito…';
+  if (!silencioso) {
+    el.className = 'estado-datos espera';
+    el.textContent = 'Cargando precios y tasas de crédito…';
+  }
 
   if (!navigator.onLine) {
+    if (silencioso) return;
     aplicarCacheLocalDatos(el, false);
     recalcularTodo();
     return;
   }
 
+  _refrescoVivoEnCurso = true;
+  _ultimoRefrescoVivo = Date.now();
   try {
     const [cfgSnap, prodSnap, empresaSnap] = await Promise.all([
       db.collection('posData').doc('configCreditoGlobal').get(),
       db.collection('posData').doc('productosPublicos').get(),
       db.collection('posData').doc('configEmpresa').get()
     ]);
-    configCreditoGlobal = getDocData(cfgSnap);
-    productosCache = getDocData(prodSnap) || [];
-    configEmpresa = getDocData(empresaSnap) || {};
+    const cfgNueva = getDocData(cfgSnap);
+    const prodNuevos = getDocData(prodSnap) || [];
+    const empresaNueva = getDocData(empresaSnap) || {};
+    const huellaNueva = JSON.stringify([cfgNueva, prodNuevos, empresaNueva]);
+    const huboCambio = huellaNueva !== _huellaDatosVivos;
+    _huellaDatosVivos = huellaNueva;
+    configCreditoGlobal = cfgNueva;
+    productosCache = prodNuevos;
+    configEmpresa = empresaNueva;
     ultimaCarga = new Date();
     try {
       localStorage.setItem('_cotMovil_configCreditoGlobal', JSON.stringify(configCreditoGlobal));
@@ -733,12 +752,37 @@ async function cargarDatosVivos() {
     const numPlazos = (configCreditoGlobal && configCreditoGlobal.plazos && configCreditoGlobal.plazos.length) || 0;
     el.className = 'estado-datos ok';
     el.innerHTML = `✅ ${productosCache.length} producto(s) y ${numPlazos || 'los plazos por defecto'} de crédito, actualizado ${formatoHora(ultimaCarga)} <button onclick="cargarDatosVivos()">Actualizar</button>`;
+    if (silencioso) {
+      // Sin cambios no se redibuja nada. Con cambios sí, y si hay una cotización en curso se avisa.
+      if (!huboCambio) return;
+      if (carrito.length > 0) {
+        el.className = 'estado-datos espera';
+        el.textContent = '🔄 Se actualizaron precios o tasas a las ' + formatoHora(ultimaCarga) + '. Revisa tu cotización.';
+      }
+    }
   } catch (e) {
     console.error('No se pudo leer Firestore:', e);
+    if (silencioso) return;   // refresco automático: se conserva lo que ya había, sin avisos
     aplicarCacheLocalDatos(el, true);
+  } finally {
+    _refrescoVivoEnCurso = false;
   }
   recalcularTodo();
 }
+
+// Refresco automático: al volver a la app (segundo plano -> primer plano) se vuelven a leer precios
+// y tasas, como máximo una vez cada 2 minutos. Antes solo se leían al iniciar sesión o al tocar 🔄,
+// así que un cambio hecho en el sistema no se veía hasta salir y volver a entrar.
+// Costo en Firebase: 3 lecturas de documento por refresco (no hay listeners en vivo).
+const REFRESCO_VIVO_MIN_MS = 2 * 60 * 1000;
+function refrescarAlVolver() {
+  if (document.visibilityState !== 'visible' || !sesion) return;
+  if (Date.now() - _ultimoRefrescoVivo < REFRESCO_VIVO_MIN_MS) return;
+  cargarDatosVivos({ silencioso: true });
+}
+document.addEventListener('visibilitychange', refrescarAlVolver);
+window.addEventListener('online', refrescarAlVolver);
+window.addEventListener('pageshow', (ev) => { if (ev.persisted) refrescarAlVolver(); });
 // Recupera el último precio/tasa guardado en este celular (localStorage) cuando
 // no hay red o Firestore no respondió. sinIntentoRed=true distingue el
 // mensaje de "estabas offline desde el inicio" vs "se intentó y falló".
