@@ -1245,7 +1245,7 @@ async function guardarUsuarioFirebase() {
     try {
         await crearUsuarioFirebase(email, pass, nombre, rol, vendedorId);
         document.querySelector('[data-modal="form-firebase-usuario"]')?.remove();
-        alert(`✅ Usuario "${nombre}" creado correctamente en Firebase.\n\n⚠️ Es posible que necesites iniciar sesión nuevamente.`);
+        alert(`✅ Usuario "${nombre}" creado correctamente en Firebase.\n\nYa puede iniciar sesión con su correo y contraseña.`);
         renderGestionUsuarios();
     } catch(err) {
         let msg = 'Error al crear usuario: ' + err.message;
@@ -1261,23 +1261,38 @@ async function crearUsuarioFirebase(email, pass, nombre, rol, vendedorId = '') {
     if (rol === 'admin') {
         throw new Error('Por seguridad, los administradores no se crean directamente desde el cliente. Crea un vendedor y asciendelo con un flujo administrativo seguro.');
     }
-    // Guardar sesión actual del admin antes de crear el usuario
-    let sesionAdmin = null;
-    try { sesionAdmin = JSON.parse(sessionStorage.getItem('sesionActiva')); } catch { sesionAdmin = null; }
-    const cred = await window._auth.createUserWithEmailAndPassword(email, pass);
+    if (!window._auth || !window._auth.currentUser) {
+        throw new Error('Tu sesión de Firebase no está activa. Cierra sesión, vuelve a entrar y reintenta.');
+    }
+    // 🛡️ La cuenta nueva se crea en una INSTANCIA SECUNDARIA de Firebase, sin tocar la sesión del
+    // admin. Antes se creaba en la sesión principal: el usuario nuevo quedaba como sesión activa y
+    // era ÉL quien escribía su propio perfil, y por eso las reglas dejaban que cualquiera con
+    // sesión (incluso anónima) se creara un perfil de vendedor. Ahora el perfil lo escribe el
+    // admin con su sesión (las reglas exigen isAdmin() para crear en /usuarios).
+    const NOMBRE_APP_SECUNDARIA = 'creacionUsuarios';
+    let appSecundaria = firebase.apps.find(a => a.name === NOMBRE_APP_SECUNDARIA);
+    if (!appSecundaria) appSecundaria = firebase.initializeApp(firebase.app().options, NOMBRE_APP_SECUNDARIA);
+    const authSecundaria = appSecundaria.auth();
+    try { await authSecundaria.setPersistence(firebase.auth.Auth.Persistence.NONE); } catch (e) { /* sin persistencia: mejor esfuerzo */ }
+
+    const cred = await authSecundaria.createUserWithEmailAndPassword(email, pass);
     const uid = cred.user.uid;
     const vendedor = vendedorId ? StorageService.get('vendedores', []).find(v => String(v.id) === String(vendedorId)) : null;
-    // Guardar perfil en Firestore
-    await window._db.collection('usuarios').doc(uid).set({ nombre, rol, email, vendedorId: vendedor ? vendedor.id : null, vendedorNombre: vendedor ? vendedor.nombre : null, creadoEn: window.localISO(new Date()), activo: true });
+    try {
+        // Perfil en Firestore, escrito con la sesión del ADMIN (window._db sigue autenticado como admin)
+        await window._db.collection('usuarios').doc(uid).set({ nombre, rol, email, vendedorId: vendedor ? vendedor.id : null, vendedorNombre: vendedor ? vendedor.nombre : null, creadoEn: window.localISO(new Date()), activo: true });
+    } catch (err) {
+        // Sin perfil la cuenta no sirve: se borra para no dejar cuentas huérfanas en Authentication
+        try { await cred.user.delete(); } catch (e2) { console.warn('No se pudo borrar la cuenta sin perfil:', uid, e2); }
+        throw err;
+    } finally {
+        try { await authSecundaria.signOut(); } catch (e3) { /* nada */ }
+    }
     // También guardar en localStorage como respaldo
     const usuarios = _getUsuarios();
     if (!usuarios.find(u => u.email === email)) {
         usuarios.push({ id: uid, uid, usuario: nombre, nombre, email, rol, vendedorId: vendedor ? vendedor.id : null, vendedorNombre: vendedor ? vendedor.nombre : null, activo: true });
         StorageService.set('usuariosConfig', usuarios);
-    }
-    // Restaurar sesión del admin en sessionStorage
-    if (sesionAdmin) {
-        _guardarSesionActiva(sesionAdmin);
     }
     return uid;
 }

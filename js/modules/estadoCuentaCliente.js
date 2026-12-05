@@ -406,6 +406,7 @@ window.renderEstadoCuentaClienteSelector = function() {
             <div id="btnGroupImpresionECC" style="display:none; gap:10px; flex-wrap:wrap;">
                 <button onclick="imprimirTicketEstadoCuentaCliente()" style="padding:12px 18px; background:#3b82f6; color:white; border:none; border-radius:8px; font-weight:bold; cursor:pointer; font-size:14px;">🖨️ Ticket Térmico</button>
                 <button onclick="imprimirPdfEstadoCuentaCliente()" style="padding:12px 18px; background:#059669; color:white; border:none; border-radius:8px; font-weight:bold; cursor:pointer; font-size:14px;">📄 PDF / A4</button>
+                <button onclick="EstadoCuentaPublico.abrirPanel(document.getElementById('eccClienteId').value, document.getElementById('eccClienteNombre').value)" style="padding:12px 18px; background:#7c3aed; color:white; border:none; border-radius:8px; font-weight:bold; cursor:pointer; font-size:14px;">🔗 Enlace al cliente</button>
                 <button id="btnImgECC" onclick="descargarImagenEstadoCuentaCliente()" style="padding:12px 18px; background:#d97706; color:white; border:none; border-radius:8px; font-weight:bold; cursor:pointer; font-size:14px;">📱 Imagen (WhatsApp)</button>
             </div>
         </div>

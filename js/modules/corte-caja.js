@@ -536,9 +536,18 @@
         const key = `${resumen.filtros.fechaInicio}|${resumen.filtros.fechaFin}|${resumen.cuenta.id}`;
         if (mantener && window._corteCajaSeleccion?.key === key) {
             const disponibles = new Set(resumen.movimientos.map(m => m._corteId));
+            // 🛡️ Antes solo se conservaba lo que ya estaba marcado: un movimiento que apareciera
+            // después en el mismo periodo (abono corregido -> id nuevo, o uno que llega por
+            // sincronización desde otro dispositivo) salía en la lista pero DESMARCADO y no
+            // sumaba al corte, sin avisar. Ahora cualquier id que esta selección nunca había
+            // visto entra marcado; solo se respeta lo que el usuario desmarcó a propósito
+            // (ids ya conocidos que no están en la selección).
+            const conocidos = window._corteCajaSeleccion.conocidos || new Set();
+            const previos = window._corteCajaSeleccion.ids || new Set();
             window._corteCajaSeleccion.ids = new Set(
-                Array.from(window._corteCajaSeleccion.ids || []).filter(id => disponibles.has(id))
+                Array.from(disponibles).filter(id => previos.has(id) || !conocidos.has(id))
             );
+            window._corteCajaSeleccion.conocidos = new Set(disponibles);
             return;
         }
         // 🛡️ NUEVO: antes de resetear a "todo marcado" (el default de un corte
@@ -555,7 +564,8 @@
             const excluidos = new Set(borrador.idsExcluidos || []);
             window._corteCajaSeleccion = {
                 key,
-                ids: new Set(Array.from(disponibles).filter(id => !excluidos.has(id)))
+                ids: new Set(Array.from(disponibles).filter(id => !excluidos.has(id))),
+                conocidos: new Set(disponibles)
             };
             window._corteCajaBorradorRestaurado = borrador;
             return;
@@ -563,7 +573,8 @@
         window._corteCajaBorradorRestaurado = null;
         window._corteCajaSeleccion = {
             key,
-            ids: new Set(resumen.movimientos.map(m => m._corteId))
+            ids: new Set(resumen.movimientos.map(m => m._corteId)),
+            conocidos: new Set(resumen.movimientos.map(m => m._corteId))
         };
     }
 
