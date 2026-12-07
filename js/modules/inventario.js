@@ -1199,33 +1199,6 @@ window.renderConsultaInventario = function() {
  .filter(m => !m.anulado);
  const ocs = window.ordenesCompra || [];
  const estadoPedidoPorProd = {};
-
- // 🔒 Reservas activas de apartados por producto (fuente: reservasInventario).
- // Existencia DISPONIBLE PARA VENTA = stock fisico - reservado (nunca negativa).
- const reservadoPorProdCiv = {};
- (typeof window.obtenerReservasInventario === 'function' ? window.obtenerReservasInventario() : []).forEach(r => {
- if (!r || r.estado !== 'Activa' || !r.productoId) return;
- reservadoPorProdCiv[String(r.productoId)] = (reservadoPorProdCiv[String(r.productoId)] || 0) + (Number(r.cantidad) || 0);
- });
- const _reservadoCiv = p => Math.min(Number(p.stock) || 0, reservadoPorProdCiv[String(p.id)] || 0);
- const _disponibleCiv = p => Math.max(0, (Number(p.stock) || 0) - (reservadoPorProdCiv[String(p.id)] || 0));
-
- // Costo promedio (misma regla de siempre: entradas del kardex, o costo base), memoizado.
- const _costoPromCache = new Map();
- const _costoPromedioCiv = p => {
- const k = String(p.id);
- if (_costoPromCache.has(k)) return _costoPromCache.get(k);
- let totalCosto = 0, totalCantidadEntrada = 0;
- kardex.filter(m => String(m.productoId) === k && m.tipoBase === 'entrada').forEach(mov => {
- const cantidadEntrada = Number(mov.cantidad || 0);
- totalCosto += Number(mov.costoUnitario || 0) * cantidadEntrada;
- totalCantidadEntrada += cantidadEntrada;
- });
- const costoBase = Number(p.costo || p.precioCompra || _invCostoHistoricoProducto(p.id) || 0);
- const c = totalCantidadEntrada > 0 && totalCosto > 0 ? (totalCosto / totalCantidadEntrada) : costoBase;
- _costoPromCache.set(k, c);
- return c;
- };
  
  ocs.forEach(oc => {
  if (!oc.articulos) return;
@@ -1258,9 +1231,7 @@ window.renderConsultaInventario = function() {
  const coincideBusqueda = !q || texto.includes(q);
  const coincideCat = (cat === 'todos' || cat === 'todas' || p.categoria === cat);
  const coincideSub = (sub === 'todos' || sub === 'todas' || p.subcategoria === sub);
- const coincideStock = stockFiltro === 'todos' ? true
- : (stockFiltro === 'con' ? (p.stock > 0)
- : (stockFiltro === 'disponible' ? (_disponibleCiv(p) > 0) : (p.stock <= 0)));
+ const coincideStock = stockFiltro === 'todos' ? true : (stockFiltro === 'con' ? (p.stock > 0) : (p.stock <= 0));
  const coincideProveedor = provFiltro === 'todos'
  ? true
  : (provFiltro === 'sin_proveedor' ? !_invTextoNormalizado(proveedorProducto) : _invTextoNormalizado(proveedorProducto) === _invTextoNormalizado(provFiltro));
@@ -1284,37 +1255,25 @@ window.renderConsultaInventario = function() {
 
  // ---- KPIs + seleccion en lote (compartidos con la pestaña "Resumen por categoría") ----
  const totalSkusCiv = productosFiltrados.length;
- // Unidades / Sin stock / Stock bajo se calculan sobre lo DISPONIBLE PARA VENTA (fisico - reservado).
- const totalFisicasCiv = productosFiltrados.reduce((s, p) => s + (Number(p.stock) || 0), 0);
- const totalReservadasCiv = productosFiltrados.reduce((s, p) => s + _reservadoCiv(p), 0);
- const totalUnidadesCiv = productosFiltrados.reduce((s, p) => s + _disponibleCiv(p), 0);
- // La consignacion (mercancia que aun no es mia) NO entra en la valuacion.
- const valorDisponibleCiv = productosFiltrados.reduce((s, p) => {
- const disp = _disponibleCiv(p);
- const consig = Math.min(disp, Number(consignacionPendientePorProd[p.id] || 0));
- return s + (disp - consig) * _costoPromedioCiv(p);
- }, 0);
- const sinStockCountCiv = productosFiltrados.filter(p => _disponibleCiv(p) <= 0).length;
- const stockBajoCountCiv = productosFiltrados.filter(p => { const s = _disponibleCiv(p); return s > 0 && s <= window.GP_STOCK_BAJO_UMBRAL; }).length;
+ const totalUnidadesCiv = productosFiltrados.reduce((s, p) => s + (Number(p.stock) || 0), 0);
+ const sinStockCountCiv = productosFiltrados.filter(p => (Number(p.stock) || 0) <= 0).length;
+ const stockBajoCountCiv = productosFiltrados.filter(p => { const s = Number(p.stock) || 0; return s > 0 && s <= window.GP_STOCK_BAJO_UMBRAL; }).length;
  const pedidoPendienteCountCiv = productosFiltrados.filter(p => (estadoPedidoPorProd[p.id] || 'ninguno') === 'pendiente').length;
 
- const kpiCiv = (label, valor, color, icono = '📦', sub = '') => `
+ const kpiCiv = (label, valor, color, icono = '📦') => `
  <div style="background:white; border:1px solid #e2e8f0; border-left:4px solid ${color}; border-radius:10px; padding:12px 14px; min-width:150px; flex:1; box-shadow:0 1px 3px rgba(15,23,42,0.04);">
  <div style="display:flex;align-items:center;gap:6px;">
  <span style="font-size:13px;">${icono}</span>
  <span style="font-size:10px; font-weight:900; letter-spacing:.03em; color:#64748b; text-transform:uppercase;">${label}</span>
  </div>
  <div style="font-size:22px; font-weight:900; color:${color}; margin-top:4px;">${valor}</div>
- ${sub ? `<div style="font-size:10px; color:#94a3b8; margin-top:2px;">${sub}</div>` : ''}
  </div>`;
  const kpisHtmlCiv = `
  <div style="display:flex; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
  ${kpiCiv('SKUs listados', totalSkusCiv, '#0f172a', '🏷️')}
- ${kpiCiv('Unidades totales', totalUnidadesCiv, '#1e40af', '📦', 'disponibles para venta · ' + totalFisicasCiv + ' fisicas')}
- ${kpiCiv('Reservadas (apartados)', totalReservadasCiv, totalReservadasCiv > 0 ? '#1d4ed8' : '#94a3b8', '🔒', 'siguen en bodega hasta la entrega')}
- ${kpiCiv('Valuacion disponible', (typeof dinero === 'function' ? dinero(valorDisponibleCiv) : valorDisponibleCiv), '#0f766e', '💲', 'costo prom. × disponibles propios (sin consignacion)')}
- ${kpiCiv('Sin stock', sinStockCountCiv, sinStockCountCiv > 0 ? '#dc2626' : '#16a34a', '⛔', 'sin disponible para venta')}
- ${kpiCiv('Stock bajo (≤' + window.GP_STOCK_BAJO_UMBRAL + ')', stockBajoCountCiv, stockBajoCountCiv > 0 ? '#d97706' : '#16a34a', '⚠️', 'sobre disponible')}
+ ${kpiCiv('Unidades totales', totalUnidadesCiv, '#1e40af', '📦')}
+ ${kpiCiv('Sin stock', sinStockCountCiv, sinStockCountCiv > 0 ? '#dc2626' : '#16a34a', '⛔')}
+ ${kpiCiv('Stock bajo (≤' + window.GP_STOCK_BAJO_UMBRAL + ')', stockBajoCountCiv, stockBajoCountCiv > 0 ? '#d97706' : '#16a34a', '⚠️')}
  ${kpiCiv('Con pedido pendiente', pedidoPendienteCountCiv, pedidoPendienteCountCiv > 0 ? '#0284c7' : '#94a3b8', '🚚')}
  </div>`;
 
@@ -1358,7 +1317,7 @@ window.renderConsultaInventario = function() {
  { key: 'provFiltro', id: 'filtroProvInv', label: 'Proveedor', defaultValue: 'todos', options: { sin_proveedor: 'Sin proveedor' } },
  { key: 'cat', id: 'filtroCatInv', label: 'Categoria', defaultValue: 'todos' },
  { key: 'sub', id: 'filtroSubInv', label: 'Subcategoria', defaultValue: 'todos' },
- { key: 'stockFiltro', id: 'filtroStockInv', label: 'Stock', defaultValue: 'todos', options: { con: 'Con stock', disponible: 'Disponible para venta', sin: 'Sin stock' } },
+ { key: 'stockFiltro', id: 'filtroStockInv', label: 'Stock', defaultValue: 'todos', options: { con: 'Con stock', sin: 'Sin stock' } },
  { key: 'pedidoFiltro', id: 'filtroPedidoInv', label: 'Pedido', defaultValue: 'todos', options: { pendiente: 'Pedido pendiente', baja: 'Pendiente baja' } },
  { key: 'ubiFiltro', id: 'filtroUbiInv', label: 'Ubicacion', defaultValue: 'todos', options: { sin_asignar: 'Sin asignar' } }
  ], 'renderConsultaInventario');
@@ -1393,24 +1352,28 @@ window.renderConsultaInventario = function() {
  productosFiltrados.forEach(p => {
  const proveedorProducto = _invProveedorProducto(p);
  // Logica de Costo Promedio
- const costoPromedio = _costoPromedioCiv(p);
- // Con el filtro "Disponible para venta" la tabla (cantidad, valuacion y totales)
- // se calcula solo sobre lo no reservado; en cualquier otro caso sigue siendo fisico.
- const modoDisponibleCiv = stockFiltro === 'disponible';
- const stockBaseCiv = modoDisponibleCiv ? _disponibleCiv(p) : (Number(p.stock) || 0);
- totalGlobalUnidades += stockBaseCiv;
+ const entradas = kardex.filter(m => String(m.productoId) === String(p.id) && m.tipoBase === 'entrada');
+ let totalCosto = 0, totalCantidadEntrada = 0;
+ entradas.forEach(mov => {
+ const cantidadEntrada = Number(mov.cantidad || 0);
+ totalCosto += Number(mov.costoUnitario || 0) * cantidadEntrada;
+ totalCantidadEntrada += cantidadEntrada;
+ });
+ const costoBase = Number(p.costo || p.precioCompra || _invCostoHistoricoProducto(p.id) || 0);
+ const costoPromedio = totalCantidadEntrada > 0 && totalCosto > 0 ? (totalCosto / totalCantidadEntrada) : costoBase;
+ const valorTotal = (p.stock || 0) * costoPromedio;
+
+ totalGlobalUnidades += (p.stock || 0);
+ totalGlobalPesos += valorTotal;
 
  // Division propio vs consignacion para este producto. Se topa al stock
  // actual por si algun ajuste manual dejo el pendiente de consignacion
  // por encima de las piezas que realmente hay en el sistema.
- const stockGeneralProd = stockBaseCiv;
+ const stockGeneralProd = Number(p.stock) || 0;
  const stockConsignacionProd = Math.min(stockGeneralProd, Number(consignacionPendientePorProd[p.id] || 0));
  const stockPropioProd = Math.max(0, stockGeneralProd - stockConsignacionProd);
  const valorPropioProd = stockPropioProd * costoPromedio;
  const valorConsignacionProd = stockConsignacionProd * costoPromedio;
- // Valuacion = solo inventario propio; la consignacion se ve pero no se valua.
- const valorTotal = valorPropioProd;
- totalGlobalPesos += valorPropioProd;
 
  subtotalUnidadesPropio += stockPropioProd;
  subtotalPesosPropio += valorPropioProd;
@@ -1439,7 +1402,7 @@ window.renderConsultaInventario = function() {
  }
 
  // Detectar stock huerfano (stock general mayor a la suma de las variantes)
- const stockGeneral = Number(p.stock) || 0; // fisico: el desglose por ubicacion y el stock huerfano siempre son fisicos
+ const stockGeneral = stockGeneralProd;
  const stockSinAsignar = stockGeneral - totalStockVariantes;
 
  // Panel de Asignacion Rapida
@@ -1478,15 +1441,12 @@ window.renderConsultaInventario = function() {
  <div style="font-size:11px; color:#475569; margin-top:3px;">Proveedor: <b>${_kardexEsc(proveedorProducto || 'Sin proveedor')}</b></div>
  </td>
  <td style="padding:12px; text-align:center;">
- <span style="font-size:18px; font-weight:bold; color:${stockGeneralProd>0?'#16a34a':'#dc2626'}">${stockGeneralProd}</span>
+ <span style="font-size:18px; font-weight:bold; color:${stockGeneral>0?'#16a34a':'#dc2626'}">${stockGeneral}</span>
  ${stockConsignacionProd > 0 ? `<div style="margin-top:4px;"><span style="font-size:10px;font-weight:bold;color:#854d0e;background:#fef3c7;padding:2px 7px;border-radius:10px;">${stockConsignacionProd} en consignacion</span></div>` : ''}
- ${modoDisponibleCiv ? `<div style="margin-top:4px;"><span style="font-size:10px;color:#64748b;">${Number(p.stock) || 0} fisica(s)</span></div>` : ''}
- ${typeof window.invBadgesReservaSegunda === 'function' ? window.invBadgesReservaSegunda(p) : ''}
  </td>
  <td style="padding:12px;">${desgloseHtml}</td>
  <td style="padding:12px; text-align:right;">
  <div style="font-weight:bold;">${typeof dinero === 'function' ? dinero(valorTotal) : valorTotal}</div>
- ${valorConsignacionProd > 0 ? `<div style="font-size:10px;color:#854d0e;">+ ${typeof dinero === 'function' ? dinero(valorConsignacionProd) : valorConsignacionProd} en consignacion (no valuada)</div>` : ''}
  <div style="font-size:11px; color:#94a3b8;">Costo: ${typeof dinero === 'function' ? dinero(costoPromedio) : costoPromedio}</div>
  </td>
  <td style="padding:12px; text-align:center; line-height:1.2;">
@@ -1516,7 +1476,7 @@ window.renderConsultaInventario = function() {
  </tr>
  <tr style="border-bottom:1px solid #e2e8f0;">
  <td></td>
- <td style="padding:12px 15px; text-align:right; color:#854d0e;">Subtotal en consignacion (no entra en la valuacion):</td>
+ <td style="padding:12px 15px; text-align:right; color:#854d0e;">Subtotal en consignacion:</td>
  <td style="padding:12px 15px; text-align:center; font-size:15px; color:#854d0e;">${subtotalUnidadesConsignacion}</td>
  <td></td>
  <td style="padding:12px 15px; text-align:right; font-size:15px; color:#854d0e;">${fmtDinero(subtotalPesosConsignacion)}</td>
@@ -1525,7 +1485,7 @@ window.renderConsultaInventario = function() {
  </tr>
  <tr>
  <td></td>
- <td style="padding:15px; text-align:right;">GRAN TOTAL${stockFiltro === 'disponible' ? ' (disponible para venta)' : ''}:<div style="font-size:10px;font-weight:normal;color:#64748b;">Unidades con consignacion · valuacion solo del inventario propio</div></td>
+ <td style="padding:15px; text-align:right;">GRAN TOTAL:</td>
  <td style="padding:15px; text-align:center; font-size:18px; color:#16a34a;">${totalGlobalUnidades}</td>
  <td></td>
  <td style="padding:15px; text-align:right; font-size:18px; color:#1e40af;">${fmtDinero(totalGlobalPesos)}</td>
@@ -2025,7 +1985,7 @@ function renderInventario(listaAMostrar = (window.productos || [])) {
  </div>
  </div>
  </td>
- <td style="padding:11px; text-align:center;"><span style="font-size:16px; font-weight:900; color:${colorStock};">${stock}</span>${typeof window.invBadgesReservaSegunda === 'function' ? window.invBadgesReservaSegunda(p) : ''}</td>
+ <td style="padding:11px; text-align:center;"><span style="font-size:16px; font-weight:900; color:${colorStock};">${stock}</span></td>
  <td style="padding:11px; text-align:right; font-weight:bold;">${typeof dinero === 'function' ? dinero(p.precio) : p.precio}</td>
  <td style="padding:11px; text-align:center;">
  <label style="position:relative;display:inline-block;width:38px;height:21px;cursor:pointer;" title="${f.activo ? 'Activo -- clic para desactivar' : 'Inactivo -- clic para activar'}">
@@ -2331,27 +2291,8 @@ function _gpPrecio6Meses(precioContado) {
  } catch (e) { return null; }
 }
 
-// Filtros de la pestaña "Resumen por categoría" (valores por defecto: con stock, ambos tipos, no resguardado).
-window._gpResumenFiltros = window._gpResumenFiltros || { stock: 'con', tipo: 'ambos', resg: 'no' };
-
 function _gpConstruirArbolCategorias() {
- const filtros = window._gpResumenFiltros || { stock: 'con', tipo: 'ambos', resg: 'no' };
  const ventasPorProducto = _gpVentasPorProducto();
-
- // Consignacion pendiente por producto (piezas que estan en la tienda pero aun no son mias).
- const consigPend = {};
- (typeof StorageService !== 'undefined' ? (StorageService.get('consignacionesActivas', []) || []) : []).forEach(c => {
- if (!c || !c.productoId) return;
- const pend = Number(c.cantidadPendiente || 0);
- if (pend > 0) consigPend[String(c.productoId)] = (consigPend[String(c.productoId)] || 0) + pend;
- });
- // Piezas resguardadas para apartados (reservas activas) por producto.
- const resPend = {};
- (typeof obtenerReservasInventario === 'function' ? (obtenerReservasInventario() || []) : []).forEach(r => {
- if (!r || r.estado !== 'Activa' || !r.productoId) return;
- resPend[String(r.productoId)] = (resPend[String(r.productoId)] || 0) + (Number(r.cantidad) || 0);
- });
-
  const arbol = {};
  (window.productos || []).forEach(p => {
  const cat = (p.categoria || 'Sin categoría').trim() || 'Sin categoría';
@@ -2359,41 +2300,20 @@ function _gpConstruirArbolCategorias() {
  const vp = ventasPorProducto[String(p.id)] || { piezasVendidas: 0, importeVenta: 0, montoRecuperado: 0 };
  const precioContado = Number(p.precio) || 0;
 
- // --- Reparto de las piezas fisicas: propio/consignacion x resguardado/libre ---
- // Supuesto: las piezas resguardadas se toman primero del inventario propio y, si no alcanzan, de la consignacion.
- const S = Math.max(0, Number(p.stock) || 0);
- const C = Math.min(S, consigPend[String(p.id)] || 0);
- const P = S - C;
- const R = Math.min(S, resPend[String(p.id)] || 0);
- const Rp = Math.min(P, R), Rc = R - Rp;
- const Lp = P - Rp, Lc = C - Rc;
- const pick = (resg, resguardado, libre, total) => resg === 'si' ? resguardado : (resg === 'no' ? libre : total);
-
- let q, qConsig;
- if (filtros.tipo === 'propio') { q = pick(filtros.resg, Rp, Lp, P); qConsig = 0; }
- else if (filtros.tipo === 'consig') { q = pick(filtros.resg, Rc, Lc, C); qConsig = q; }
- else { q = pick(filtros.resg, R, Lp + Lc, S); qConsig = pick(filtros.resg, Rc, Lc, C); }
- // Valuacion: la consignacion no se valua cuando se mezcla con inventario propio ("Ambos").
- const qVal = filtros.tipo === 'ambos' ? pick(filtros.resg, Rp, Lp, P) : q;
-
- if (filtros.stock === 'con' && q <= 0) return;
- if (filtros.stock === 'sin' && q > 0) return;
-
  if (!arbol[cat]) arbol[cat] = {};
  if (!arbol[cat][sub]) arbol[cat][sub] = [];
  arbol[cat][sub].push({
  id: p.id,
  nombre: p.nombre || '(sin nombre)',
- stock: q,
- qConsig,
+ stock: Number(p.stock) || 0,
  // 🛡️ Valor del inventario: SOLO piezas con existencia (stock 0 o negativo no suma).
- stockPos: q,
+ stockPos: Math.max(0, Number(p.stock) || 0),
  costo: Number(p.costo) || 0,
  precioContado,
  precio6: _gpPrecio6Meses(precioContado),
- valorCosto: qVal * (Number(p.costo) || 0),
- valorContado: qVal * precioContado,
- valor6: qVal * (Number(_gpPrecio6Meses(precioContado)) || 0),
+ valorCosto: Math.max(0, Number(p.stock) || 0) * (Number(p.costo) || 0),
+ valorContado: Math.max(0, Number(p.stock) || 0) * precioContado,
+ valor6: Math.max(0, Number(p.stock) || 0) * (Number(_gpPrecio6Meses(precioContado)) || 0),
  piezasVendidas: vp.piezasVendidas,
  importeVenta: vp.importeVenta,
  montoRecuperado: vp.montoRecuperado,
@@ -2403,12 +2323,6 @@ function _gpConstruirArbolCategorias() {
  });
  return arbol;
 }
-
-window._gpSetFiltroResumen = function(clave, valor) {
- window._gpResumenFiltros = window._gpResumenFiltros || { stock: 'con', tipo: 'ambos', resg: 'no' };
- window._gpResumenFiltros[clave] = valor;
- renderResumenCategorias();
-};
 
 function _gpSumar(lista, campo) { return lista.reduce((s, x) => s + (Number(x[campo]) || 0), 0); }
 
@@ -2420,16 +2334,6 @@ function renderResumenCategorias() {
  const money = v => typeof dinero === 'function' ? dinero(v) : Number(v || 0).toFixed(2);
  // Importe de inventario: si no hay existencia (importe 0) no se muestra dinero, solo un guion.
  const moneyInv = v => (Number(v) > 0.004 ? money(v) : '<span style="color:#cbd5e1;">—</span>');
-
- const frGp = window._gpResumenFiltros || { stock: 'con', tipo: 'ambos', resg: 'no' };
- const selGp = (clave, etiqueta, opciones) => `<div><label style="font-size:11px;font-weight:900;color:#475569;">${etiqueta}</label><select onchange="_gpSetFiltroResumen('${clave}', this.value)" style="width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:6px;">${opciones.map(([v, t]) => `<option value="${v}" ${frGp[clave] === v ? 'selected' : ''}>${t}</option>`).join('')}</select></div>`;
- const barraFiltrosGp = `
- <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:10px;">
- ${selGp('stock', 'STOCK', [['con', 'Con stock'], ['sin', 'Sin stock'], ['todos', 'Todos']])}
- ${selGp('tipo', 'TIPO DE INVENTARIO', [['ambos', 'Ambos (propio y consignación)'], ['propio', 'Propio'], ['consig', 'A consignación']])}
- ${selGp('resg', 'RESGUARDO PARA APARTADO', [['no', 'No resguardado'], ['si', 'Resguardado'], ['ambos', 'Ambos']])}
- </div>
- <p style="color:#64748b;font-size:11.5px;margin:0 0 12px;">Los filtros definen qué piezas se cuentan en Stock y en los importes. Con "Ambos" tipos, la consignación se cuenta en piezas pero no se valúa (elige "A consignación" para ver su valor). Las piezas resguardadas se descuentan primero del inventario propio.</p>`;
 
  const fila = (nivel, clave, expandKey, celdas, tieneHijos) => {
  const indent = nivel * 22;
@@ -2491,7 +2395,7 @@ function renderResumenCategorias() {
  <td style="padding:9px 12px 9px 56px; color:#334155;">
  <span style="text-decoration:underline; text-decoration-color:#cbd5e1;">${p.nombre}</span>${p.esUnicaCompra ? ' <span title="Compra única" style="font-size:11px;">🔒</span>' : ''}${p.activo ? '' : ' <span style="font-size:10px;color:#991b1b;font-weight:bold;">(inactivo)</span>'}
  </td>
- <td style="padding:9px;text-align:center;color:${p.stock <= 0 ? '#dc2626' : '#0f172a'};font-weight:bold;">${p.stock}${p.qConsig > 0 && frGp.tipo === 'ambos' ? `<div style="font-size:10px;color:#854d0e;font-weight:400;">${p.qConsig} en consignación</div>` : ''}</td>
+ <td style="padding:9px;text-align:center;color:${p.stock <= 0 ? '#dc2626' : '#0f172a'};font-weight:bold;">${p.stock}</td>
  <td style="padding:9px;text-align:right;">${p.stockPos > 0 ? money(p.valorCosto) + `<div style="font-size:10px;color:#94a3b8;">${money(p.costo)} c/u</div>` : '<span style="color:#cbd5e1;">—</span>'}</td>
  <td style="padding:9px;text-align:right;font-weight:bold;">${p.stockPos > 0 ? money(p.valorContado) + `<div style="font-size:10px;color:#94a3b8;font-weight:400;">${money(p.precioContado)} c/u</div>` : '<span style="color:#cbd5e1;">—</span>'}</td>
  <td style="padding:9px;text-align:right;color:#7c3aed;">${p.stockPos > 0 && p.precio6 != null ? money(p.valor6) + `<div style="font-size:10px;color:#94a3b8;">${money(p.precio6)} c/u</div>` : '<span style="color:#cbd5e1;">—</span>'}</td>
@@ -2506,7 +2410,7 @@ function renderResumenCategorias() {
  const todosLosProductosGp = Object.values(arbol).flatMap(subs => Object.values(subs).flat());
  const totalFilaGp = todosLosProductosGp.length ? `
  <tr style="background:#1e293b; color:white; font-weight:900;">
- <td style="padding:12px;">TOTAL INVENTARIO (según los filtros)</td>
+ <td style="padding:12px;">TOTAL INVENTARIO (solo productos con existencia)</td>
  <td style="padding:12px;text-align:center;">${_gpSumar(todosLosProductosGp, 'stockPos')}</td>
  <td style="padding:12px;text-align:right;">${money(_gpSumar(todosLosProductosGp, 'valorCosto'))}</td>
  <td style="padding:12px;text-align:right;">${money(_gpSumar(todosLosProductosGp, 'valorContado'))}</td>
@@ -2517,11 +2421,10 @@ function renderResumenCategorias() {
  </tr>` : '';
 
  if (Object.keys(arbol).length === 0) {
- filasHtml = `<tr><td colspan="8" style="text-align:center;color:gray;padding:20px;">No hay productos con estos filtros.</td></tr>`;
+ filasHtml = `<tr><td colspan="8" style="text-align:center;color:gray;padding:20px;">No hay productos en el catálogo.</td></tr>`;
  }
 
  cont.innerHTML = `
- ${barraFiltrosGp}
  <p style="color:#64748b;font-size:12.5px;margin:0 0 12px;">
  Click en una fila de categoría o subcategoría para expandir. Costo, precio contado y precio a 6 meses son el valor de lo que TIENES en existencia (piezas en stock × costo o precio unitario); un producto sin stock no suma. "Precio a 6 meses" se calcula con una tasa fija de ${GP_TASA_MENSUAL_6M}% mensual (interés simple) -- las ventas reales usan la tasa que captures en cada caso. "Monto recuperado" en ventas a crédito con varios artículos es un reparto proporcional del cobro de esa cuenta, no un rastreo peso por peso.
  </p>
@@ -2768,8 +2671,13 @@ function calcularStockReservado(productoId, colorElegido = '', ubicacionElegida 
     if (!productoId) return 0;
     const colorNorm = _resInvNormalizar(colorElegido);
     const ubicNorm = _resInvNormalizar(ubicacionElegida);
+    // Al ENTREGAR una venta que ya tenía su pieza reservada, esa misma reserva
+    // no debe restar disponibilidad (si no, la pieza se bloquearía a sí misma).
+    // La pantalla de entregas fija window._reservasExcluirFolio mientras valida.
+    const folioExcluido = window._reservasExcluirFolio ? String(window._reservasExcluirFolio) : '';
     return obtenerReservasInventario()
         .filter(r => r.estado === 'Activa' && String(r.productoId) === String(productoId))
+        .filter(r => !folioExcluido || String(r.folio) !== folioExcluido)
         .filter(r => !ubicNorm || _resInvNormalizar(r.ubicacion || 'General') === ubicNorm)
         .filter(r => !colorNorm || _resInvNormalizar(r.color || 'General') === colorNorm)
         .reduce((s, r) => s + (Number(r.cantidad) || 0), 0);
@@ -2783,7 +2691,7 @@ function obtenerReservasActivasPorFolio(folio) {
 // esa validación ya la hace _validarOrigenEntregaVenta/_resolverOrigenEntregaVenta
 // (que ahora también restan calcularStockReservado) ANTES de llegar
 // a este punto, para no duplicar la regla de negocio en dos lugares.
-function crearReservaInventario({ folio, clienteNombre = '', productoId, nombreProducto = '', color = '', ubicacion = '', cantidad }) {
+function crearReservaInventario({ folio, clienteNombre = '', productoId, nombreProducto = '', color = '', ubicacion = '', cantidad, tipo = 'apartado' }) {
     const cant = Number(cantidad || 0);
     if (!folio || !productoId || cant <= 0) {
         console.error('crearReservaInventario: datos incompletos', { folio, productoId, cantidad });
@@ -2798,6 +2706,9 @@ function crearReservaInventario({ folio, clienteNombre = '', productoId, nombreP
         color: color || '',
         ubicacion: ubicacion || '',
         cantidad: cant,
+        // 'apartado' (resguardo hasta liquidar) o 'venta' (venta cerrada cuya
+        // pieza sale del almacén pero se entrega después).
+        tipo: tipo === 'venta' ? 'venta' : 'apartado',
         estado: 'Activa',
         motivoLiberacion: null,
         fechaCreacion: window.localISO ? window.localISO(new Date()) : new Date().toISOString(),
@@ -2844,7 +2755,45 @@ function marcarReservaConsumida(reservaId) {
     return _guardarReservasInventario(reservas);
 }
 
+// Consume (total o parcialmente) la reserva activa de un folio para un
+// producto al entregar físicamente la mercancía. Si se entrega menos de lo
+// reservado, la reserva baja de cantidad y sigue Activa por el resto; si se
+// entrega todo, pasa a 'Consumida'. Devuelve cuántas piezas consumió.
+function consumirReservaParcial(folio, productoId, cantidad, color = '') {
+    let restante = Number(cantidad || 0);
+    if (!folio || !productoId || restante <= 0) return 0;
+    const colorNorm = _resInvNormalizar(color);
+    const reservas = obtenerReservasInventario();
+    let consumido = 0;
+    const ahora = window.localISO ? window.localISO(new Date()) : new Date().toISOString();
+    reservas
+        .filter(r => r.estado === 'Activa' && String(r.folio) === String(folio) && String(r.productoId) === String(productoId))
+        .sort((a, b) => {
+            // primero las que coinciden con el color entregado
+            const ca = colorNorm && _resInvNormalizar(a.color || '') === colorNorm ? 0 : 1;
+            const cb = colorNorm && _resInvNormalizar(b.color || '') === colorNorm ? 0 : 1;
+            return ca - cb;
+        })
+        .forEach(r => {
+            if (restante <= 0) return;
+            const enReserva = Number(r.cantidad) || 0;
+            const toma = Math.min(enReserva, restante);
+            if (toma <= 0) return;
+            r.cantidad = enReserva - toma;
+            if (r.cantidad <= 0.0001) {
+                r.cantidad = 0;
+                r.estado = 'Consumida';
+                r.fechaResolucion = ahora;
+            }
+            restante -= toma;
+            consumido += toma;
+        });
+    if (consumido > 0) _guardarReservasInventario(reservas);
+    return consumido;
+}
+
 window.obtenerReservasInventario = obtenerReservasInventario;
+window.consumirReservaParcial = consumirReservaParcial;
 window.calcularStockReservado = calcularStockReservado;
 window.obtenerReservasActivasPorFolio = obtenerReservasActivasPorFolio;
 window.crearReservaInventario = crearReservaInventario;

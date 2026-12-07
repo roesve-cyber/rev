@@ -142,6 +142,10 @@ function _ventaProductoPendientePlano(x = {}) {
         requiereCompra: x.requiereCompra !== false,
         generarEntregaPendiente: x.generarEntregaPendiente !== false,
         motivo: x.motivo || "",
+        // 🏬 'almacen_despues' = pieza del almacén que se vende ahora pero se entrega después
+        // (queda reservada). reservaCreada evita duplicar la reserva al autorizar en Bóveda.
+        modoEntrega: x.modoEntrega || "",
+        reservaCreada: x.reservaCreada === true,
         salidaOperativaAplicada: x.salidaOperativaAplicada === true || item.salidaOperativaAplicada === true
     };
 }
@@ -1279,6 +1283,17 @@ function _renderOpcionesOrigenVenta(prod, item) {
     if (!opciones.length) {
         return `<div style="background:#fef2f2;border:1px solid #fecaca;color:#991b1b;border-radius:8px;padding:10px;font-size:12px;">No hay ubicaciones con existencia disponible. Se ira directo a sobre pedido.</div>`;
     }
+    if (opciones.length === 1) {
+        // Una sola ubicación: no hay nada que elegir. Se deja la tarjeta oculta (el flujo la usa
+        // para preseleccionar) y solo se muestra de dónde sale.
+        const unica = opciones[0];
+        return `
+        <div style="margin-top:8px;font-size:12px;color:#475569;">📍 Sale de <b>${_escapeHtml(unica.ubicacion)}</b> · ${Number(unica.stock || 0)} pza.
+            <button type="button" id="btn-origen-${idDom}-${_ventaDomId(unica.ubicacion)}" data-origen-producto="${_escapeHtml(idDom)}"
+                onclick="seleccionarOrigenInventario('${idProdArg}', '${_ventaJsArg(unica.ubicacion)}')" style="display:none;"></button>
+            <div id="origen-seleccionado-${idDom}" style="display:none;"></div>
+        </div>`;
+    }
     return `
         <div style="margin-top:10px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:10px;">
             <div style="font-size:12px;color:#1e40af;font-weight:900;margin-bottom:8px;">Elige la ubicacion fisica de salida: <span style="background:#dcfce7;color:#166534;border-radius:999px;padding:2px 8px;font-size:11px;">⭐ Se sugiere tomar de inventario</span></div>
@@ -1320,6 +1335,7 @@ function _ventaDecisionesStockCompletas() {
         const decision = decisionesInventario[_decisionInvKey(item)];
         if (!decision || typeof decision.entregar !== 'boolean') return false;
         if (decision.entregar === true) return !!(decision.ubicacion || item.ubicacionElegida);
+        if (decision.diferida === true) return !!(decision.ubicacion || item.ubicacionElegida);
         return decision.confirmadoSobrePedido === true;
     });
 }
@@ -2009,7 +2025,10 @@ function mostrarDialogoInventario(metodoPago, totalContado, enganche, saldoAFina
             // posible. Si hay 0 (inconsistencia rara entre stock total y
             // ubicaciones registradas) se trata como caso a revisar, no se
             // asume nada solo.
-            if (opciones.length === 1) {
+            // 🏬 Venta normal (no apartado): SIEMPRE se le pregunta al vendedor cómo sale la
+            // pieza (entregar ahora / del almacén y entregar después / sobre pedido), aunque
+            // haya una sola ubicación. La ubicación única sí queda preseleccionada.
+            if (opciones.length === 1 && metodoPago === "apartado") {
                 const ubicacion = opciones[0].ubicacion;
                 decisionesInventario[_decisionInvKey(x.item)] = { entregar: true, ubicacion, confirmadoSobrePedido: false };
                 const idxCarrito = carrito.findIndex(i => String(i.id) === String(x.prod.id) && !i.esSegunda);
@@ -2094,15 +2113,16 @@ function mostrarDialogoInventario(metodoPago, totalContado, enganche, saldoAFina
                         📌 Elige de qué ubicación se reserva esta pieza para el cliente. No se descuenta inventario ni se entrega hasta liquidar el apartado.
                    </div>`;
             } else if (opcionesDisponibles.length > 0) {
+                const _dm = _ventaDomId(idProd);
+                const _btnModo = 'flex:1 1 0; min-width:110px; padding:12px 8px; text-align:center; background:white; color:#334155; border:2px solid #cbd5e1; border-radius:10px; cursor:pointer; font-weight:800; font-size:13px; transition:all .15s ease;';
                 accionesInventario = `
-                   <div style="min-width:170px;">
-                        <small id="estado-decision-${idProd}" style="display:block;color:#92400e; line-height:1.3; font-weight:bold;margin-bottom:6px;">Elige la ubicación de salida →</small>
-                        <button onclick="setDecisionInventario('${idProdArg}', false)"
-                                id="btn-no-${idProd}"
-                                style="padding:9px 12px; width:100%; background:none; color:#92400e; border:1px solid #fcd34d; border-radius:8px; cursor:pointer; font-weight:800; font-size:12px;">
-                            📦 Mandar sobre pedido
-                        </button>
+                   <div style="flex:1 1 100%; display:flex; flex-wrap:wrap; gap:6px; margin-top:4px;">
+                        <button type="button" id="modo-ahora-${_dm}" onclick="setModoEntregaInventario('${idProdArg}', 'ahora')" style="${_btnModo}">🚚 Entregar hoy</button>
+                        <button type="button" id="modo-despues-${_dm}" onclick="setModoEntregaInventario('${idProdArg}', 'despues')" style="${_btnModo}">🏬 Entregar después</button>
+                        <button type="button" id="modo-pedido-${_dm}" onclick="setModoEntregaInventario('${idProdArg}', 'pedido')" style="${_btnModo}">📦 Sobre pedido</button>
+                        <small id="estado-decision-${idProd}" style="flex:1 1 100%; display:block; color:#92400e; line-height:1.3; font-weight:bold;">Elige cómo sale →</small>
                         <button onclick="setDecisionInventario('${idProdArg}', true)" id="btn-si-${idProd}" style="display:none;"></button>
+                        <button onclick="setDecisionInventario('${idProdArg}', false)" id="btn-no-${idProd}" style="display:none;"></button>
                    </div>`;
             } else {
                 accionesInventario = `
@@ -2215,9 +2235,18 @@ function mostrarDialogoInventario(metodoPago, totalContado, enganche, saldoAFina
 
 function seleccionarOrigenInventario(productoId, ubicacion) {
     if (!decisionesInventario[productoId]) decisionesInventario[productoId] = {};
+    const _modoPrevio = decisionesInventario[productoId].modo;
     decisionesInventario[productoId].ubicacion = ubicacion;
-    decisionesInventario[productoId].entregar = true;
     decisionesInventario[productoId].confirmadoSobrePedido = false;
+    if (_modoPrevio === 'despues') {
+        // Sigue siendo "del almacén, entregar después": solo cambia la ubicación reservada.
+        decisionesInventario[productoId].entregar = false;
+        decisionesInventario[productoId].diferida = true;
+    } else {
+        decisionesInventario[productoId].entregar = true;
+        decisionesInventario[productoId].diferida = false;
+        decisionesInventario[productoId].modo = 'ahora';
+    }
 
     const idx = carrito.findIndex(item => String(item.id) === String(productoId));
     if (idx !== -1) {
@@ -2225,7 +2254,7 @@ function seleccionarOrigenInventario(productoId, ubicacion) {
         StorageService.set("carrito", carrito);
     }
 
-    setDecisionInventario(productoId, true, { saltarValidacionUbicacion: true });
+    if (_modoPrevio !== 'despues') setDecisionInventario(productoId, true, { saltarValidacionUbicacion: true });
     const idDom = _ventaDomId(productoId);
     document.querySelectorAll(`[data-origen-producto="${idDom}"]`).forEach(btn => {
         btn.style.background = '#f8fafc';
@@ -2254,10 +2283,74 @@ function seleccionarOrigenInventario(productoId, ubicacion) {
         estado.style.color = '#166534';
         estado.innerHTML = `Tomaras inventario de ${_escapeHtml(ubicacion)}.`;
     }
+    _pintarModoEntrega(productoId);
     _actualizarBotonProcesarInventario();
 }
 
-function setDecisionInventario(productoId, entregar) {
+// 🏬 Cómo sale cada pieza con existencia: 'ahora' (se entrega hoy), 'despues' (sale del almacén
+// pero se entrega después: queda reservada) o 'pedido' (sobre pedido: requisición de compra).
+function setModoEntregaInventario(productoId, modo) {
+    if (!decisionesInventario[productoId]) decisionesInventario[productoId] = {};
+    const decision = decisionesInventario[productoId];
+    const item = carrito.find(i => String(i.id) === String(productoId));
+    const prod = productos.find(p => String(p.id) === String(productoId));
+
+    if (modo === 'pedido') {
+        decision.confirmadoSobrePedido = false;
+        setDecisionInventario(productoId, false, { sinConfirmar: true });
+        if (decision.confirmadoSobrePedido !== true) return; // canceló el aviso
+        decision.modo = 'pedido';
+        decision.diferida = false;
+        decision.entregar = false;
+        _pintarModoEntrega(productoId);
+        _actualizarBotonProcesarInventario();
+        return;
+    }
+
+    const ubic = decision.ubicacion || item?.ubicacionElegida || '';
+    if (!ubic) {
+        alert(`Selecciona primero la ubicacion de salida para "${prod?.nombre || item?.nombre || 'producto'}".`);
+        return;
+    }
+    decision.modo = modo === 'despues' ? 'despues' : 'ahora';
+    decision.confirmadoSobrePedido = false;
+    // seleccionarOrigenInventario reacomoda entregar/diferida según el modo y repinta.
+    seleccionarOrigenInventario(productoId, ubic);
+}
+
+function _pintarModoEntrega(productoId) {
+    const decision = decisionesInventario[productoId] || {};
+    const idDom = _ventaDomId(productoId);
+    const modo = decision.modo || '';
+    const colores = { ahora: '#16a34a', despues: '#2563eb', pedido: '#f59e0b' };
+    ['ahora', 'despues', 'pedido'].forEach(m => {
+        const b = document.getElementById(`modo-${m}-${idDom}`);
+        if (!b) return;
+        const activo = modo === m;
+        b.style.background = activo ? colores[m] : 'white';
+        b.style.color = activo ? 'white' : '#334155';
+        b.style.borderColor = activo ? colores[m] : '#cbd5e1';
+        b.style.boxShadow = activo ? '0 0 0 3px rgba(15,23,42,.10)' : 'none';
+    });
+    const ubic = decision.ubicacion || '';
+    const estado = document.getElementById(`estado-decision-${productoId}`);
+    const nota = document.getElementById(`origen-seleccionado-${idDom}`);
+    if (modo === 'ahora') {
+        if (estado) { estado.style.color = '#166534'; estado.innerHTML = `Sale de ${_escapeHtml(ubic)} y se entrega hoy.`; }
+    } else if (modo === 'despues') {
+        if (estado) { estado.style.color = '#1d4ed8'; estado.innerHTML = `Apartada en ${_escapeHtml(ubic)}; se entrega después desde Entregas.`; }
+        if (nota) {
+            nota.style.background = '#dbeafe';
+            nota.style.borderColor = '#93c5fd';
+            nota.style.color = '#1e40af';
+            nota.innerHTML = `<strong>Reservada en almacén:</strong> ${_escapeHtml(ubic)} — entrega posterior`;
+        }
+    } else if (modo === 'pedido') {
+        if (estado) { estado.style.color = '#92400e'; estado.innerHTML = 'Sobre pedido: se genera requisición de compra.'; }
+    }
+}
+
+function setDecisionInventario(productoId, entregar, opciones) {
     if (!decisionesInventario[productoId]) decisionesInventario[productoId] = {};
     const decision = decisionesInventario[productoId];
     const prod = productos.find(p => String(p.id) === String(productoId));
@@ -2270,7 +2363,7 @@ function setDecisionInventario(productoId, entregar) {
 
     if (!entregar) {
         const tieneStock = prod && _stockDisponibleParaSolicitudVenta(prod, item || {}) >= Number(item?.cantidad || 1);
-        if (tieneStock && !confirm(`"${prod?.nombre || item?.nombre || 'Producto'}" tiene inventario disponible.\n\nConfirma que NO lo tomaras de inventario y que quedara sobre pedido/pendiente.`)) {
+        if (tieneStock && !(opciones && opciones.sinConfirmar) && !confirm(`"${prod?.nombre || item?.nombre || 'Producto'}" tiene inventario disponible.\n\nConfirma que NO lo tomaras de inventario y que quedara SOBRE PEDIDO (se generara una requisicion de compra y la entrega queda pendiente).`)) {
             return;
         }
         decision.confirmadoSobrePedido = true;
@@ -2386,11 +2479,32 @@ window.confirmarDecisionesInventario = function(metodoPago, totalContado, enganc
             return;
         }
 
-        if (metodoPago !== "apartado" && tieneStock && decision && decision.entregar === false && decision.confirmadoSobrePedido !== true) {
+        if (metodoPago !== "apartado" && tieneStock && decision && decision.entregar === false && decision.diferida !== true && decision.confirmadoSobrePedido !== true) {
             errorInventario = `Confirma sobre pedido para "${prod.nombre || item.nombre}" antes de procesar la venta.`;
             return;
         }
         
+        // 🏬 Del almacén, entrega posterior: la pieza queda RESERVADA para este cliente (no se
+        // descuenta del stock físico hasta entregarla) y aparece en Entregas pendientes.
+        if (metodoPago !== "apartado" && tieneStock && decision && decision.diferida === true) {
+            const colorDif = (decision.color !== undefined) ? decision.color : (item.colorElegido || '');
+            const ubicacionDif = (decision.ubicacion !== undefined) ? decision.ubicacion : (item.ubicacionElegida || '');
+            const validacionDif = _validarOrigenEntregaVenta(prod, item, { color: colorDif, ubicacion: ubicacionDif });
+            if (!validacionDif.ok) {
+                errorInventario = validacionDif.mensaje;
+                return;
+            }
+            productosAPendiente.push({
+                item: { ...item, colorElegido: colorDif, ubicacionElegida: ubicacionDif },
+                prod,
+                requiereCompra: false,
+                generarEntregaPendiente: true,
+                modoEntrega: 'almacen_despues',
+                motivo: 'Reservada en almacén — entrega posterior'
+            });
+            return;
+        }
+
         const puedeEntregarAhora = metodoPago !== "apartado" && tieneStock && decision && decision.entregar;
 
         if (puedeEntregarAhora) {
@@ -2409,11 +2523,14 @@ window.confirmarDecisionesInventario = function(metodoPago, totalContado, enganc
             productosAPendiente.push({
                 item,
                 prod,
-                requiereCompra: !tieneStock,
+                // Sobre pedido (por decisión o por falta de stock) siempre genera requisición de
+                // compra. "Tengo la pieza pero la entrego después" ya NO cae aquí: es el modo
+                // 'almacen_despues' (reserva), que no genera compra.
+                requiereCompra: metodoPago === "apartado" ? !tieneStock : true,
                 generarEntregaPendiente: metodoPago !== "apartado",
                 motivo: metodoPago === "apartado"
                     ? "Apartado en resguardo hasta liquidación"
-                    : (tieneStock ? "Entrega diferida por decisión de venta" : "Sin stock en almacén")
+                    : (tieneStock ? "Sobre pedido por decisión de venta" : "Sin stock en almacén")
             });
         }
     });
@@ -2498,6 +2615,25 @@ function procesarVentaFinal(metodoPago, totalContado, enganche, saldoAFinanciar,
         })
         : [];
 
+    // 🏬 Piezas del almacén que se entregan después: se RESERVAN desde el momento de la venta
+    // (aunque la venta esté en Bóveda) para que nadie más pueda venderlas. No tocan stock ni kardex.
+    (productosSinStock || []).forEach(x => {
+        if (x.modoEntrega !== 'almacen_despues' || x.reservaCreada === true) return;
+        if (typeof window.crearReservaInventario !== 'function') return;
+        const rDif = window.crearReservaInventario({
+            folio: folioVenta,
+            clienteNombre: clienteSeleccionado?.nombre || '',
+            productoId: x.prod?.id ?? x.item?.productoId ?? x.item?.id,
+            nombreProducto: x.item?.nombre || x.prod?.nombre || '',
+            color: x.item?.colorElegido || '',
+            ubicacion: x.item?.ubicacionElegida || '',
+            cantidad: x.item?.cantidad || 1,
+            tipo: 'venta'
+        });
+        if (rDif.ok) x.reservaCreada = true;
+        else console.error('No se pudo reservar la pieza de la venta', folioVenta, x.item?.nombre, rDif.mensaje);
+    });
+
     let articulosEntregaOperativa = [];
     if (productosConStock && productosConStock.length > 0 && metodoPago !== "apartado") {
         articulosEntregaOperativa = _aplicarSalidaInventarioOperativa(folioVenta, productosConStock);
@@ -2571,57 +2707,36 @@ function procesarVentaFinal(metodoPago, totalContado, enganche, saldoAFinanciar,
     // normalizarlo entero y volver a subirlo — eso arriesgaba pisar la
     // aprobación/rechazo de OTRA venta que otro dispositivo acababa de resolver
     // justo en ese instante.
-    // 📮 pushAtomo ahora devuelve si realmente subió; si no, queda en la cola de salida del
-    // dispositivo y se reintenta solo. NO se espera aquí (el flujo de caja/entrega no se detiene:
-    // no hay reimpresión de ventas pendientes y la venta ya no se pierde), pero la bitácora ya no
-    // dice "enviada a la bóveda" cuando no lo fue, y se avisa al usuario.
-    // Los valores se capturan ANTES: al terminar el flujo se limpian clienteSeleccionado y carrito.
-    const _envioVentaCliente = clienteSeleccionado?.nombre || null;
-    const _envioVentaClienteId = clienteSeleccionado?.id || null;
-    const _envioVentaFolio = folioVenta;
-    const _envioVentaTotal = totalContado;
-    const _avisoVentaBoveda = {
-        tipo: 'venta',
-        id: `venta-${folioVenta}`,
-        titulo: 'Venta pendiente en Boveda',
-        cuerpo: `${clienteSeleccionado.nombre || 'Cliente'} - ${typeof dinero === 'function' ? dinero(totalContado) : totalContado}`,
-        folio: folioVenta,
-        cliente: clienteSeleccionado.nombre,
-        total: totalContado
-    };
-    StorageService.pushAtomo("ventasPendientes", _normalizarVentaPendienteFirestore(cuarentena), { aviso: _avisoVentaBoveda })
-        .catch(err => ({ subioANube: false, error: err }))
-        .then(envio => {
-            const llego = !!(envio?.subioANube || envio?.soloLocal);
-            try {
-                window.AuditService?.log?.({
-                    accion: llego ? 'BOVEDA_VENTA_PENDIENTE' : 'BOVEDA_VENTA_EN_COLA',
-                    modulo: 'Ventas',
-                    entidad: 'venta',
-                    entidadId: _envioVentaFolio,
-                    detalle: llego
-                        ? `Venta enviada a la bóveda de autorizaciones`
-                        : `Venta capturada pero NO llegó a la nube: quedó en la cola de este dispositivo`,
-                    monto: _envioVentaTotal,
-                    severidad: 'riesgo',
-                    datos: {
-                        clienteId: _envioVentaClienteId,
-                        clienteNombre: _envioVentaCliente,
-                        metodoPago,
-                        enganche,
-                        estatus: 'Pendiente',
-                        subioANube: llego,
-                        ...(llego ? {} : { encoladoEnDispositivo: !!envio?.encolado, motivoFalla: String(envio?.error?.message || '') })
-                    }
-                });
-            } catch (e) { console.warn('Bitácora de venta a bóveda:', e); }
-            if (llego) {
-                // Si no llegó, el aviso a Auditoría se retiene: la cola lo dispara cuando la venta llegue.
-                if (typeof window.notificarBovedaAutorizacion === 'function') window.notificarBovedaAutorizacion(_avisoVentaBoveda);
-            } else {
-                alert(`⚠️ VENTA SIN CONFIRMAR EN LA NUBE\n\nLa venta ${_envioVentaFolio} quedó guardada SOLO en este dispositivo y se enviará sola a la bóveda de autorizaciones en cuanto haya conexión.\n\nLos documentos ya se emitieron. No cierres sesión ni limpies este navegador hasta que la venta aparezca en la bóveda.`);
+    StorageService.pushAtomo("ventasPendientes", _normalizarVentaPendienteFirestore(cuarentena));
+    if (window.AuditService?.log) {
+        window.AuditService.log({
+            accion: 'BOVEDA_VENTA_PENDIENTE',
+            modulo: 'Ventas',
+            entidad: 'venta',
+            entidadId: folioVenta,
+            detalle: `Venta enviada a la bóveda de autorizaciones`,
+            monto: totalContado,
+            severidad: 'riesgo',
+            datos: {
+                clienteId: clienteSeleccionado?.id || null,
+                clienteNombre: clienteSeleccionado?.nombre || null,
+                metodoPago,
+                enganche,
+                estatus: 'Pendiente'
             }
         });
+    }
+    if (typeof window.notificarBovedaAutorizacion === 'function') {
+        window.notificarBovedaAutorizacion({
+            tipo: 'venta',
+            id: `venta-${folioVenta}`,
+            titulo: 'Venta pendiente en Boveda',
+            cuerpo: `${clienteSeleccionado.nombre || 'Cliente'} - ${typeof dinero === 'function' ? dinero(totalContado) : totalContado}`,
+            folio: folioVenta,
+            cliente: clienteSeleccionado.nombre,
+            total: totalContado
+        });
+    }
 
     // 3. Emitir documentos operativos aunque la venta quede en cuarentena.
     // La cuarentena es administrativa; no debe detener caja ni entrega.
@@ -2837,6 +2952,25 @@ window.ejecutarVentaAutorizadaReal = async function(metodoPago, totalContado, en
         const colorElegido = x.item.colorElegido || '';
         const nombreConColor = colorElegido ? `${x.prod.nombre} (Color: ${colorElegido})` : x.prod.nombre;
 
+        const esAlmacenDespues = x.modoEntrega === 'almacen_despues';
+        if (esAlmacenDespues && typeof window.obtenerReservasActivasPorFolio === 'function' && typeof window.crearReservaInventario === 'function') {
+            // Respaldo: si por algo la reserva no existe (p. ej. se liberó a mano), se recrea.
+            const yaReservada = window.obtenerReservasActivasPorFolio(folioVenta)
+                .some(r => String(r.productoId) === String(x.prod.id));
+            if (!yaReservada) {
+                window.crearReservaInventario({
+                    folio: folioVenta,
+                    clienteNombre: datosVentaP?.cliente?.nombre || '',
+                    productoId: x.prod.id,
+                    nombreProducto: x.prod.nombre || '',
+                    color: colorElegido,
+                    ubicacion: x.item?.ubicacionElegida || '',
+                    cantidad: cantidadSolicitada,
+                    tipo: 'venta'
+                });
+            }
+        }
+
         if (x.generarEntregaPendiente !== false) {
             entregasPendientes.push({
                 id: Date.now() + Math.random(),
@@ -2845,6 +2979,9 @@ window.ejecutarVentaAutorizadaReal = async function(metodoPago, totalContado, en
                 nombre: nombreConColor,
                 cantidad: cantidadSolicitada,
                 colorElegido,
+                ubicacionElegida: esAlmacenDespues ? (x.item?.ubicacionElegida || '') : '',
+                // true = pieza del almacén ya reservada; false = sobre pedido / sin stock
+                origenAlmacen: esAlmacenDespues,
                 motivo: x.motivo || "Entrega pendiente"
             });
         }
@@ -3602,7 +3739,13 @@ function renderEntregas() {
     pendientes.forEach(s => {
         html += `<tr>
             <td><strong style="cursor:pointer; color:#2980b9; text-decoration:underline;" onclick="abrirDetalleEntrega(${s.id})">${s.clienteNombre || ''}</strong><br><small style="color:#94a3b8;">${s.folioVenta || ''}</small></td>
-            <td style="max-width:220px;">${window.resumenProductosVenta(s.items)}</td>
+            <td style="max-width:220px;">${window.resumenProductosVenta(s.items)}${(() => {
+                const vivos = (s.items || []).filter(i => Number(i.cantidad) > 0);
+                const nAlm = vivos.filter(i => i.origenAlmacen === true).length;
+                const nPed = vivos.filter(i => i.origenAlmacen === false).length;
+                return (nAlm ? '<br><small style="color:#1d4ed8;font-weight:700;">🏬 ' + nAlm + ' reservada(s) en almacén</small>' : '')
+                     + (nPed ? '<br><small style="color:#b45309;font-weight:700;">📦 ' + nPed + ' sobre pedido</small>' : '');
+            })()}</td>
             <td>${s.fecha || ''}</td>
             <td><small>${s.metodoPago || ''}</small></td>
             <td style="text-align:center;">
@@ -3626,7 +3769,10 @@ function abrirDetalleEntrega(idSalida) {
     const telefono = clienteObj ? (clienteObj.telefono || '') : '';
 
     // Generamos los inputs para que el vendedor decida cuánto entregar hoy
-    const itemsHtml = (s.items || []).map((i, index) => {
+    // La reserva de ESTE folio no debe restar disponibilidad al mostrar de dónde sale.
+    window._reservasExcluirFolio = s.folioVenta;
+    let itemsHtml = '';
+    try { itemsHtml = (s.items || []).map((i, index) => {
         if (i.cantidad <= 0) return ''; // Si ya se entregó todo este item, lo omitimos
         const prodActual = StorageService.get("productos", []).find(p => String(p.id) === String(i.productoId));
         // 🏷️ Misma regla que en la venta: si el stock actual solo puede
@@ -3675,6 +3821,7 @@ function abrirDetalleEntrega(idSalida) {
             <td style="padding:8px; border-bottom:1px solid #f3f4f6;">
                 <strong>${i.nombre || ''}</strong>
                 ${i.colorElegido ? `<br><small style="color:#64748b;">Color: ${i.colorElegido}</small>` : ''}
+                ${i.origenAlmacen === true ? `<br><small style="color:#1d4ed8;font-weight:700;">🏬 Reservada en almacén${i.ubicacionElegida ? ' (' + _escapeHtml(i.ubicacionElegida) + ')' : ''}</small>` : (i.origenAlmacen === false ? `<br><small style="color:#b45309;font-weight:700;">📦 Sobre pedido</small>` : '')}
                 ${selectorUbicacionHtml}
                 ${avisoColorFlexible}
             </td>
@@ -3685,7 +3832,7 @@ function abrirDetalleEntrega(idSalida) {
                 ${cantidadInputHtml}
             </td>
         </tr>`;
-    }).join('');
+    }).join(''); } finally { window._reservasExcluirFolio = null; }
 
     const modalHTML = `
         <div data-modal="detalle-entrega" style="position:fixed; inset:0; background:rgba(0,0,0,0.8); z-index:6000; display:flex; justify-content:center; align-items:center;">
@@ -3746,7 +3893,19 @@ function abrirDetalleEntrega(idSalida) {
     document.body.insertAdjacentHTML('beforeend', modalHTML);
 }
 
+// 🏬 Mientras se valida/descuenta una entrega, la reserva del propio folio no debe restar
+// disponibilidad (si no, la pieza reservada para este cliente se bloquearía a sí misma).
 function aplicarSalidaPendienteVentas(idSalida) {
+    const salidaRef = StorageService.get("salidasPendientesVenta", []).find(x => String(x.id) === String(idSalida));
+    window._reservasExcluirFolio = salidaRef ? salidaRef.folioVenta : null;
+    try {
+        return _aplicarSalidaPendienteVentasInterno(idSalida);
+    } finally {
+        window._reservasExcluirFolio = null;
+    }
+}
+
+function _aplicarSalidaPendienteVentasInterno(idSalida) {
     let salidas = StorageService.get("salidasPendientesVenta", []);
     const idx = salidas.findIndex(s => String(s.id) === String(idSalida));
     if (idx === -1) return;
@@ -3842,6 +4001,10 @@ function aplicarSalidaPendienteVentas(idSalida) {
                 });
                 item.ubicacionElegida = ubicacionSeleccionada;
                 item.cantidad -= cantAEntregar;
+                // La pieza ya salió físicamente: la reserva (si la había) se consume.
+                if (item.origenAlmacen === true && typeof window.consumirReservaParcial === 'function') {
+                    window.consumirReservaParcial(s.folioVenta, item.productoId, cantAEntregar, item.colorElegido || '');
+                }
             }
         }
         if (item.cantidad > 0) quedanPendientes = true;
@@ -5428,6 +5591,14 @@ window.revisarVentaPendiente = function(index) {
         const cantidad = x.item?.cantidad || 1;
         const yaSalio = x.salidaOperativaAplicada === true;
 
+        if (x.modoEntrega === 'almacen_despues') {
+            const ubicacionRes = x.item?.ubicacionElegida || 'Sin ubicación asignada';
+            return `<div style="display:flex; justify-content:space-between; gap:8px; padding:5px 0; border-bottom:1px dashed #e2e8f0; font-size:12px;">
+                <span>⬢ ${nombre}${colorTxt} <b>×${cantidad}</b></span>
+                <span style="text-align:right; color:#1d4ed8; font-weight:bold;">🏬 Reservada en almacén — ${ubicacionRes} <br><small style="font-weight:normal;">(se entrega después, desde Entregas pendientes)</small></span>
+            </div>`;
+        }
+
         if (yaSalio) {
             const ubicacion = x.item?.ubicacionElegida || 'Sin ubicación asignada';
             return `<div style="display:flex; justify-content:space-between; gap:8px; padding:5px 0; border-bottom:1px dashed #e2e8f0; font-size:12px;">
@@ -5623,6 +5794,10 @@ async function _aprobarVentaCuarentenaAsync(index) {
         const nuevosSinStock = [];
         _desenvolverListaVentaPendiente(v.args[8]).forEach(x => {
             if (x.salidaOperativaAplicada === true) nuevosConStock.push(x);
+        });
+        // Las piezas reservadas para entrega posterior no se editan aquí: se conservan.
+        _desenvolverListaVentaPendiente(v.args[9]).forEach(x => {
+            if (x.modoEntrega === 'almacen_despues') nuevosSinStock.push(x);
         });
         for (const fila of _invCtx.filas) {
             const chk = document.querySelector(`.authInvEntregaChk[data-row="${fila.rowId}"]`);
@@ -5833,6 +6008,9 @@ async function _continuarRechazoVentaCuarentena({ v, folio, tieneSalidaOperativa
     }
     if (tieneSalidaOperativa && folio) {
         _cancelReingresarInventarioPorVenta(folio, 'Rechazo de venta provisional en Boveda', condicionesArticulos || null);
+    }
+    if (folio && typeof window.liberarReservasPorFolio === 'function') {
+        window.liberarReservasPorFolio(folio, 'Rechazo de venta provisional en Boveda');
     }
     const resSyncRechazo = await StorageService.actualizarAtomo("ventasPendientes", v.idCuarentena, {
         estado: 'Rechazado', status: 'Rechazado', estatus: 'Rechazado',
@@ -7047,6 +7225,9 @@ window.ejecutarCancelacionVenta = function() {
 
     const salidas = StorageService.get("salidasPendientesVenta", []).map(s => s.folioVenta === ctx.folio ? { ...s, estatus: 'Cancelado', motivoCancelacion: motivo, fechaCancelacion: _cancelIsoAhora() } : s);
     StorageService.set("salidasPendientesVenta", salidas);
+    if (typeof window.liberarReservasPorFolio === 'function') {
+        window.liberarReservasPorFolio(ctx.folio, `Cancelación de venta: ${motivo}`);
+    }
     const reqs = StorageService.get("requisicionesCompra", []).map(r => r.folioVenta === ctx.folio ? { ...r, estatus: 'Cancelada', motivoCancelacion: motivo } : r);
     StorageService.set("requisicionesCompra", reqs);
 

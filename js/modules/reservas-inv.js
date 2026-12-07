@@ -78,7 +78,7 @@
                 .reduce(function (s, r) { return s + num(r.cantidad); }, 0);
             if (reservado > 0) {
                 var disp = Math.max(0, num(p.stock) - reservado);
-                out += '<div style="margin-top:4px;"><span title="Piezas prometidas a apartados activos. Siguen en bodega hasta la entrega." ' +
+                out += '<div style="margin-top:4px;"><span title="Piezas prometidas a apartados o ventas por entregar. Siguen en bodega hasta la entrega." ' +
                     'style="font-size:10px;font-weight:bold;color:#1d4ed8;background:#dbeafe;padding:2px 7px;border-radius:10px;">' +
                     '🔒 ' + reservado + ' reservada' + (reservado === 1 ? '' : 's') + ' · ' + disp + ' disp.</span></div>';
             }
@@ -159,9 +159,21 @@
         var filas = reservasActivas().map(function (r) {
             var p = prods.find(function (x) { return String(x.id) === String(r.productoId); });
             var ap = apartados.find(function (a) { return a.folio === r.folio; });
+            var esVenta = r.tipo === 'venta';
             var fisico = fisicoEn(p, r.color, r.ubicacion);
             var alertas = [];
-            if (!ap) alertas.push('Apartado no encontrado');
+            if (esVenta) {
+                // Reserva de una VENTA (pieza del almacén que se entrega después):
+                // vigente mientras haya entrega pendiente o la venta siga en Bóveda.
+                var hayEntrega = (StorageService.get('salidasPendientesVenta', []) || []).some(function (s) {
+                    return s.folioVenta === r.folio && (s.estatus === 'Pendiente' || s.estatus === 'Parcial');
+                });
+                var enBoveda = (StorageService.get('ventasPendientes', []) || []).some(function (v) {
+                    var f = (v.args && v.args[5]) || (v.datosVenta && v.datosVenta.folio);
+                    return f === r.folio && norm(v.estatus || v.estado || v.status) === 'PENDIENTE';
+                });
+                if (!hayEntrega && !enBoveda) alertas.push('Sin entrega pendiente ni venta en Bóveda: la reserva debió liberarse');
+            } else if (!ap) alertas.push('Apartado no encontrado');
             else if (norm(ap.estado) !== 'PENDIENTE') alertas.push('Apartado "' + ap.estado + '": la reserva debió liberarse');
             if (!p) alertas.push('Producto ya no existe');
             else if (fisico < num(r.cantidad)) alertas.push('Físico (' + fisico + ') menor a lo reservado');
@@ -180,7 +192,7 @@
             '<div style="font-size:13px;color:#475569;margin-bottom:8px;">' +
             '<b>' + filas.length + '</b> reserva(s) activa(s) · <b>' + piezas + '</b> pieza(s)' +
             (conAlerta ? ' · <b style="color:#b45309;">' + conAlerta + ' con alerta ⚠️</b>' : ' · sin alertas ✅') +
-            '<br><small style="color:#64748b;">Una reserva aparta la pieza para un apartado sin sacarla del stock físico. Se consume al entregar el apartado y se libera al cancelarlo. ' +
+            '<br><small style="color:#64748b;">Una reserva aparta la pieza para un apartado (o para una venta que se entrega después) sin sacarla del stock físico. Se consume al entregar y se libera al cancelar. ' +
             'Libera manualmente solo reservas huérfanas (apartado ya entregado/cancelado) o capturadas por error.</small></div>';
 
         if (!filas.length) return html + '<div style="padding:30px;text-align:center;color:#94a3b8;">No hay reservas activas.</div>';
@@ -194,7 +206,7 @@
         filas.forEach(function (f) {
             var r = f.r;
             html += '<tr style="border-bottom:1px solid #e2e8f0;background:' + (f.alertas.length ? '#fffbeb' : '#fff') + ';">' +
-                '<td style="padding:8px;"><b>' + esc(r.folio) + '</b><br><small style="color:#64748b;">' + esc(r.clienteNombre || '-') + '</small></td>' +
+                '<td style="padding:8px;"><b>' + esc(r.folio) + '</b>' + (r.tipo === 'venta' ? ' <span style="font-size:10px;background:#dbeafe;color:#1d4ed8;border-radius:8px;padding:1px 6px;font-weight:bold;">venta · entrega pendiente</span>' : '') + '<br><small style="color:#64748b;">' + esc(r.clienteNombre || '-') + '</small></td>' +
                 '<td style="padding:8px;">' + esc(r.nombreProducto || (f.p && f.p.nombre) || r.productoId) + '<br><small style="color:#94a3b8;">desde ' + esc(String(r.fechaCreacion || '').slice(0, 10)) + '</small></td>' +
                 '<td style="padding:8px;">' + esc(r.color || '(sin color)') + '<br><small style="color:#64748b;">' + esc(r.ubicacion || '(sin ubicación)') + '</small></td>' +
                 '<td style="padding:8px;text-align:center;font-weight:bold;">' + num(r.cantidad) + '</td>' +
