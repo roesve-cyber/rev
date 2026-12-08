@@ -146,6 +146,7 @@ function _ventaProductoPendientePlano(x = {}) {
         // (queda reservada). reservaCreada evita duplicar la reserva al autorizar en Bóveda.
         modoEntrega: x.modoEntrega || "",
         reservaCreada: x.reservaCreada === true,
+        entregaCreada: x.entregaCreada === true,
         salidaOperativaAplicada: x.salidaOperativaAplicada === true || item.salidaOperativaAplicada === true
     };
 }
@@ -2634,6 +2635,43 @@ function procesarVentaFinal(metodoPago, totalContado, enganche, saldoAFinanciar,
         else console.error('No se pudo reservar la pieza de la venta', folioVenta, x.item?.nombre, rDif.mensaje);
     });
 
+    // 🏬 La entrega diferida se ve en "Entregas pendientes" desde la captura. Queda marcada
+    // "en revisión de Bóveda" (no se puede entregar) hasta que el admin autorice la venta;
+    // si la rechazan, esta entrega se cancela junto con la reserva.
+    const _difListos = (productosSinStock || []).filter(x => x.modoEntrega === 'almacen_despues' && x.reservaCreada === true && x.entregaCreada !== true);
+    if (_difListos.length > 0) {
+        const _salidasProv = StorageService.get("salidasPendientesVenta", []);
+        _salidasProv.push({
+            id: Date.now() + Math.floor(Math.random() * 1000),
+            folioVenta,
+            fecha: fechaHoy,
+            fechaIso: fechaVentaIso,
+            clienteId: clienteSeleccionado?.id,
+            clienteNombre: clienteSeleccionado?.nombre || '',
+            clienteDireccion: clienteSeleccionado?.direccion || '',
+            clienteTelefono: clienteSeleccionado?.telefono || '',
+            metodoPago,
+            items: _difListos.map(x => {
+                const col = x.item?.colorElegido || '';
+                return {
+                    id: Date.now() + Math.random(),
+                    folioVenta,
+                    productoId: x.prod.id,
+                    nombre: col ? `${x.prod.nombre} (Color: ${col})` : x.prod.nombre,
+                    cantidad: x.item?.cantidad || 1,
+                    colorElegido: col,
+                    ubicacionElegida: x.item?.ubicacionElegida || '',
+                    origenAlmacen: true,
+                    motivo: x.motivo || 'Reservada en almacén — entrega posterior'
+                };
+            }),
+            estatus: "Pendiente",
+            enRevisionBoveda: true
+        });
+        StorageService.set("salidasPendientesVenta", _salidasProv);
+        _difListos.forEach(x => { x.entregaCreada = true; });
+    }
+
     let articulosEntregaOperativa = [];
     if (productosConStock && productosConStock.length > 0 && metodoPago !== "apartado") {
         articulosEntregaOperativa = _aplicarSalidaInventarioOperativa(folioVenta, productosConStock);
@@ -2947,6 +2985,14 @@ window.ejecutarVentaAutorizadaReal = async function(metodoPago, totalContado, en
     }
 
     // PASO 2: CREAR ENTREGAS PENDIENTES Y REQUISICIONES
+    // Las entregas diferidas (almacén) ya existen desde la captura: aquí solo se les quita la
+    // marca "en revisión de Bóveda" para que ya se puedan entregar.
+    const hayProvisionales = salidasPendientesVenta.some(sp => sp.folioVenta === folioVenta && sp.enRevisionBoveda === true);
+    if (hayProvisionales) {
+        salidasPendientesVenta = salidasPendientesVenta.map(sp =>
+            (sp.folioVenta === folioVenta && sp.enRevisionBoveda === true) ? { ...sp, enRevisionBoveda: false } : sp);
+        StorageService.set("salidasPendientesVenta", salidasPendientesVenta);
+    }
     productosSinStock.forEach(x => {
         const cantidadSolicitada = x.item.cantidad || 1;
         const colorElegido = x.item.colorElegido || '';
@@ -2971,7 +3017,8 @@ window.ejecutarVentaAutorizadaReal = async function(metodoPago, totalContado, en
             }
         }
 
-        if (x.generarEntregaPendiente !== false) {
+        const yaTieneEntrega = esAlmacenDespues && x.entregaCreada === true && hayProvisionales;
+        if (x.generarEntregaPendiente !== false && !yaTieneEntrega) {
             entregasPendientes.push({
                 id: Date.now() + Math.random(),
                 folioVenta,
@@ -3746,7 +3793,7 @@ function renderEntregas() {
                 return (nAlm ? '<br><small style="color:#1d4ed8;font-weight:700;">🏬 ' + nAlm + ' reservada(s) en almacén</small>' : '')
                      + (nPed ? '<br><small style="color:#b45309;font-weight:700;">📦 ' + nPed + ' sobre pedido</small>' : '');
             })()}</td>
-            <td>${s.fecha || ''}</td>
+            <td>${s.fecha || ''}${s.enRevisionBoveda === true ? '<br><small style="color:#92400e;font-weight:700;">⏳ En Bóveda</small>' : ''}</td>
             <td><small>${s.metodoPago || ''}</small></td>
             <td style="text-align:center;">
                 <button onclick="abrirDetalleEntrega(${s.id})" style="background:#3498db; color:white; border:none; padding:6px 10px; border-radius:4px; cursor:pointer; margin-right:4px;">Detalle</button>
@@ -3762,6 +3809,10 @@ function abrirDetalleEntrega(idSalida) {
     salidasPendientesVenta = StorageService.get("salidasPendientesVenta", []);
     const s = salidasPendientesVenta.find(x => String(x.id) === String(idSalida));
     if (!s) return;
+    if (s.enRevisionBoveda === true) {
+        alert('⏳ Esta venta aún está en revisión en la Bóveda.\n\nLa pieza ya está apartada para el cliente; podrás entregarla en cuanto el administrador autorice la venta.');
+        return;
+    }
 
     let clientes = StorageService.get("clientes", []);
     const clienteObj = clientes.find(c => String(c.id) === String(s.clienteId));
@@ -3911,6 +3962,10 @@ function _aplicarSalidaPendienteVentasInterno(idSalida) {
     if (idx === -1) return;
 
     const s = salidas[idx];
+    if (s.enRevisionBoveda === true) {
+        alert('⏳ Esta venta aún está en revisión en la Bóveda. Se podrá entregar cuando se autorice.');
+        return;
+    }
     const productosActuales = StorageService.get("productos", []);
     
     // ========================================================
@@ -6011,6 +6066,15 @@ async function _continuarRechazoVentaCuarentena({ v, folio, tieneSalidaOperativa
     }
     if (folio && typeof window.liberarReservasPorFolio === 'function') {
         window.liberarReservasPorFolio(folio, 'Rechazo de venta provisional en Boveda');
+    }
+    if (folio) {
+        const _spRech = StorageService.get("salidasPendientesVenta", []);
+        if (_spRech.some(sp => sp.folioVenta === folio && sp.enRevisionBoveda === true)) {
+            StorageService.set("salidasPendientesVenta", _spRech.map(sp =>
+                (sp.folioVenta === folio && sp.enRevisionBoveda === true)
+                    ? { ...sp, estatus: 'Cancelada', enRevisionBoveda: false, motivoCancelacion: 'Rechazo de venta provisional en Boveda' }
+                    : sp));
+        }
     }
     const resSyncRechazo = await StorageService.actualizarAtomo("ventasPendientes", v.idCuarentena, {
         estado: 'Rechazado', status: 'Rechazado', estatus: 'Rechazado',
