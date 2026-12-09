@@ -3752,9 +3752,32 @@ function _cxcSnapshotSaldosAbonos(cuenta, movimientosPrevios = null) {
         }));
 }
 
+// 🛡️ Borra movimientos de caja DIRECTO en Firestore (documento por registro).
+// Antes la recreación solo filtraba el arreglo local y confiaba en que
+// StorageService.set() detectara el borrado comparando contra un caché en
+// memoria (_ultimoSyncPorRegistro_movimientosCaja); si ese caché estaba vacío
+// el borrado nunca llegaba a Firestore y el movimiento viejo reaparecía en la
+// siguiente descarga (abono duplicado en la cuenta equivocada).
+function _cxcBorrarMovimientosCajaFirestore(ids) {
+    try {
+        if (!ids || !ids.length) return Promise.resolve();
+        if (!window._firebaseActivo || !window._db) return Promise.resolve();
+        const coleccion = window._db.collection('posData').doc('movimientosCaja').collection('registros');
+        return Promise.all(ids.map(id => {
+            const clave = String(id).replace(/\//g, '-').slice(0, 400);
+            return coleccion.doc(clave).delete().catch(e => console.warn('No se pudo borrar movimientoCaja en Firestore:', clave, e));
+        }));
+    } catch (e) {
+        console.warn('Borrado directo de movimientosCaja falló:', e);
+        return Promise.resolve();
+    }
+}
+
 function _cxcRecrearMovimientosAbonos(cuenta) {
     let movimientosCaja = StorageService.get("movimientosCaja", []);
-    movimientosCaja = movimientosCaja.filter(m => String(m.referencia || '') !== `ABONO-${cuenta.folio}`);
+    const refAbono = `ABONO-${cuenta.folio}`;
+    const idsViejos = movimientosCaja.filter(m => String(m.referencia || '') === refAbono).map(m => m.id);
+    movimientosCaja = movimientosCaja.filter(m => String(m.referencia || '') !== refAbono);
     (cuenta.abonos || []).filter(_cxcAbonoVigente).forEach((ab) => {
         movimientosCaja.push({
             id: Date.now() + Math.random(),
@@ -3763,7 +3786,7 @@ function _cxcRecrearMovimientosAbonos(cuenta) {
             monto: Number(ab.monto || 0),
             tipo: "ingreso",
             concepto: `Abono a ${_cxcNombreClienteVigente(cuenta)} - ${cuenta.folio}`,
-            referencia: `ABONO-${cuenta.folio}`,
+            referencia: refAbono,
             cuenta: ab.cuentaId || ab.medioPago || 'efectivo',
             medioPago: ab.medioPago || 'efectivo',
             etiquetaCuenta: ab.etiquetaCuenta || ab.medioPago || 'Efectivo',
@@ -3774,7 +3797,53 @@ function _cxcRecrearMovimientosAbonos(cuenta) {
         });
     });
     StorageService.set("movimientosCaja", movimientosCaja);
+    // Borrado explícito en Firestore de los movimientos reemplazados.
+    _cxcBorrarMovimientosCajaFirestore(idsViejos);
 }
+
+// 🔎 Detector/limpiador de movimientos de abono duplicados o huérfanos
+// (consola: limpiarMovimientosAbonoDuplicados() solo reporta;
+//  limpiarMovimientosAbonoDuplicados(true) los elimina).
+// Solo revisa folios con idOperacion (VTA-...), nunca las cuentas MIG
+// migradas (sus movimientos no tienen idOperacion).
+window.limpiarMovimientosAbonoDuplicados = async function(aplicar = false) {
+    const cuentas = StorageService.get("cuentasPorCobrar", []);
+    const movs = StorageService.get("movimientosCaja", []);
+    const sobrantes = [];
+    cuentas.forEach(c => {
+        if (!c || !c.folio || String(c.folio).startsWith('MIG-')) return;
+        const ref = `ABONO-${c.folio}`;
+        const delFolio = movs.filter(m => String(m.referencia || '') === ref && m.idOperacion);
+        if (!delFolio.length) return;
+        const abonos = (c.abonos || []).filter(_cxcAbonoVigente);
+        const usados = new Set();
+        abonos.forEach(ab => {
+            const idOp = String(ab.idOperacion || ab.idCuarentena || ab.id || '');
+            if (!idOp) return;
+            const cand = delFolio.filter(m => String(m.idOperacion) === idOp);
+            const buenos = cand.filter(m => String(m.cuenta) === String(ab.cuentaId || ab.medioPago || 'efectivo') && Math.abs(Number(m.monto) - Number(ab.monto)) < 0.01);
+            const conservar = buenos.find(m => m.folio) || buenos[0];
+            if (conservar) usados.add(conservar.id);
+        });
+        delFolio.forEach(m => {
+            if (!usados.has(m.id)) sobrantes.push({ folio: c.folio, id: m.id, cuenta: m.cuenta, monto: m.monto, fecha: m.fecha });
+        });
+    });
+    console.table(sobrantes);
+    if (!aplicar || !sobrantes.length) {
+        console.log(`Movimientos de abono sobrantes: ${sobrantes.length}. Para eliminarlos: limpiarMovimientosAbonoDuplicados(true)`);
+        return sobrantes;
+    }
+    if (!confirm(`Se eliminarán ${sobrantes.length} movimientos de caja sobrantes (ingresos de abono duplicados o de cuenta equivocada). ¿Continuar?`)) return sobrantes;
+    const ids = new Set(sobrantes.map(x => String(x.id)));
+    StorageService.set("movimientosCaja", movs.filter(m => !ids.has(String(m.id))));
+    await _cxcBorrarMovimientosCajaFirestore(sobrantes.map(x => x.id));
+    if (window.AuditService?.log) {
+        window.AuditService.log({ accion: 'LIMPIEZA_MOV_ABONO_DUPLICADOS', modulo: 'CxC', entidad: 'MovimientoCaja', entidadId: 'varios', detalle: `Eliminados ${sobrantes.length} movimientos de abono sobrantes`, severidad: 'riesgo', datos: { sobrantes } });
+    }
+    alert(`Listo: ${sobrantes.length} movimiento(s) eliminados. Recarga la app para ver los saldos actualizados.`);
+    return sobrantes;
+};
 
 function _cxcRecalcularCuentaPorAbonos(cuenta, pagares) {
     cuenta.abonos = Array.isArray(cuenta.abonos) ? cuenta.abonos : [];
