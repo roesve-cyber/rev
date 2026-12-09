@@ -3441,6 +3441,18 @@ function generarLeyendaPagare(datosVenta, totalAPagar, esCompacta = false) {
 }
 
 
+// 🛡️ Pagarés que SÍ forman el calendario vigente de un folio. Excluye los Cancelados
+// (p. ej. los que reemplazó una reestructura de plazo), pero conserva los marcados
+// "liquidado por ..." (cuenta saldada por política) igual que _cxcRecalcularCuentaPorAbonos.
+// Sin este filtro, tras reestructurar el contrato/ticket listaba el calendario viejo
+// MÁS el nuevo y sumaba ambos en el gran total.
+function _pagaresVigentesDeFolio(pagares, folio) {
+    return (pagares || [])
+        .filter(p => p && p.folio === folio)
+        .filter(p => String(p.estado || '').toLowerCase() !== 'cancelado' || String(p.nota || '').toLowerCase().includes('liquidado por'))
+        .sort((a, b) => new Date(a.fechaVencimiento) - new Date(b.fechaVencimiento));
+}
+
 // ===== GENERADOR DE TICKET TÉRMICO (80MM) CON CALENDARIO LIMPIO =====
 function generarTicketMediaHoja(datosVenta) {
     const folio = datosVenta.folio;
@@ -3451,7 +3463,7 @@ function generarTicketMediaHoja(datosVenta) {
     let totalAPagar = 0;
     let tablaPagares = '';
     const pagares = StorageService.get("pagaresSistema", []);
-    const pagaresOficiales = pagares.filter(p => p.folio === folio);
+    const pagaresOficiales = _pagaresVigentesDeFolio(pagares, folio);
     let pagaresDelFolio = pagaresOficiales.length > 0 ? pagaresOficiales : (datosVenta.pagaresPreview || []);
     if (datosVenta.metodo === "credito" && pagaresDelFolio.length === 0 && datosVenta.plan) {
         pagaresDelFolio = _generarPagaresPreviewVentaCredito({
@@ -3701,7 +3713,7 @@ function generarTicketMediaHoja(datosVenta) {
 function guardarTicketEnRegistro(datosVenta, folio) {
     let registroTickets = StorageService.get("registroTickets", []);
     const pagares = StorageService.get("pagaresSistema", []);
-    const pagaresDelFolio = pagares.filter(p => p.folio === folio);
+    const pagaresDelFolio = _pagaresVigentesDeFolio(pagares, folio);
 
     const ticketRegistro = {
         id: Date.now(),
