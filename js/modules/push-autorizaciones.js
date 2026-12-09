@@ -137,6 +137,12 @@ async function _activarPushAutorizacionesAsync() {
 
     const registration = await navigator.serviceWorker.register('/sw.js');
     try { await registration.update(); } catch {}
+    // 🔄 Token NUEVO en cada activación. Si el navegador conserva un token que Firebase ya rechazó,
+    // getToken() lo devolvería igual y la Cloud Function lo volvería a desactivar (ciclo). Se borra el
+    // anterior para forzar uno nuevo; el registro viejo se marca inactivo más abajo.
+    const tokenPrevio = localStorage.getItem(PUSH_AUTH_TOKEN_KEY) || '';
+    try { if (typeof window._messaging.deleteToken === 'function') await window._messaging.deleteToken(); }
+    catch (e) { console.warn('No se pudo borrar el token anterior (se continúa):', e); }
     const token = await window._messaging.getToken({ vapidKey, serviceWorkerRegistration: registration });
     if (!token) return alert('Firebase no devolvio token. Revisa la llave VAPID y que la app este en HTTPS.');
 
@@ -160,6 +166,15 @@ async function _activarPushAutorizacionesAsync() {
         }
         localStorage.setItem(PUSH_AUTH_TOKEN_KEY, token);
         _pushAuthGuardarConfig({ activo: true, vapidKey, ultimoToken: token, ultimoRegistro: new Date().toISOString() });
+        // El token anterior de ESTE celular ya no sirve: se marca inactivo para que la función no lo siga intentando.
+        if (window._db && tokenPrevio && tokenPrevio !== token) {
+            try {
+                await window._db.collection('pushTokens').doc(_pushAuthTokenId(tokenPrevio)).set({
+                    token: tokenPrevio, usuarioUid: firebaseUser.uid, activo: false,
+                    error: 'reemplazado-por-nuevo-token', actualizadoEn: Date.now()
+                }, { merge: true });
+            } catch (e) { console.warn('No se pudo desactivar el token anterior:', e); }
+        }
     } catch (err) {
         localStorage.removeItem(PUSH_AUTH_TOKEN_KEY);
         _pushAuthGuardarConfig({ activo: false, ultimoToken: '', ultimoRegistro: '' });
@@ -272,6 +287,10 @@ async function _diagnosticarPushAutorizacionesAsync() {
             const reg = await navigator.serviceWorker.getRegistration('/sw.js');
             lineas.push(`SW /sw.js: ${reg ? 'registrado' : 'sin registro'}`);
             if (reg) {
+                try {
+                    const sub = reg.pushManager ? await reg.pushManager.getSubscription() : null;
+                    lineas.push(`Suscripcion push del navegador: ${sub ? 'si' : 'NO'}`);
+                } catch {}
                 try { await reg.update(); } catch {}
             }
         }
@@ -287,6 +306,7 @@ async function _diagnosticarPushAutorizacionesAsync() {
                 if (tokenDoc.exists) {
                     const d = tokenDoc.data() || {};
                     lineas.push(`Token activo/rol: ${d.activo !== false ? 'activo' : 'inactivo'} / ${d.rol || '-'}`);
+                    if (d.error) lineas.push(`Error registrado en este token: ${d.error}`);
                 }
             }
             if (sesion.rol === 'admin') {
