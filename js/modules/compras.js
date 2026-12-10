@@ -606,6 +606,48 @@ window._etiquetaCuentaDeOption = function(sel) {
     return String(opt.text || '').replace(/\s+—\s+[-−$\d,.\s]*\d[-−$\d,.\s]*$/, '').trim();
 };
 
+// 🚛 MANIOBRAS DE RECEPCIÓN: bloque opcional que comparten los dos flujos de recepción (orden de compra y
+// compra directa). `p` es un prefijo para que los ids no choquen ('rec' = OC, 'rf' = recepción física).
+// Se registra como gasto estándar (registrarGastoManiobras, gastos.js); no cambia el costo del producto.
+window._buildBloqueManiobras = function(p) {
+    const lbl = 'font-size:11px;font-weight:bold;color:#0369a1;display:block;margin:8px 0 3px;';
+    const inp = 'width:100%;padding:8px;border:1px solid #bae6fd;border-radius:6px;font-size:13px;box-sizing:border-box;';
+    return `
+    <div style="margin-bottom:16px;border:1px solid #bae6fd;background:#f0f9ff;border-radius:8px;padding:12px;">
+      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:bold;color:#0369a1;">
+        <input type="checkbox" id="${p}ManAplica" style="width:18px;height:18px;"
+               onchange="document.getElementById('${p}ManCampos').style.display = this.checked ? 'block' : 'none'">
+        🚛 Registrar gasto de maniobras (si aplica)
+      </label>
+      <div id="${p}ManCampos" style="display:none;margin-top:6px;">
+        <label style="${lbl}">MONTO ($)</label>
+        <input type="number" id="${p}ManMonto" min="0" step="0.01" placeholder="0.00" style="${inp}">
+        <label style="${lbl}">¿DE QUÉ CUENTA SALE EL DINERO?</label>
+        ${window._buildSelectorCuentas(p + 'ManCuenta', false)}
+        <label style="${lbl}">PAGADO A (opcional)</label>
+        <input type="text" id="${p}ManPersona" placeholder="Ej: cargadores, nombre del maniobrista" style="${inp}">
+        <label style="${lbl}">NOTA (opcional)</label>
+        <input type="text" id="${p}ManNota" placeholder="Detalle de la maniobra" style="${inp}">
+        <p style="margin:8px 0 0;font-size:11px;color:#64748b;">Se registra como gasto (categoría Maniobras). No cambia el costo del producto.</p>
+      </div>
+    </div>`;
+};
+
+// Lee y valida el bloque. { aplica:false } si no se marcó; { aplica:true, error } si falta algo.
+window._leerBloqueManiobras = function(p) {
+    if (document.getElementById(`${p}ManAplica`)?.checked !== true) return { aplica: false };
+    const monto = parseFloat(document.getElementById(`${p}ManMonto`)?.value) || 0;
+    const sel = document.getElementById(`${p}ManCuenta`);
+    if (monto <= 0) return { aplica: true, error: '⚠️ Maniobras: ingresa un monto mayor a $0 (o desmarca la casilla).' };
+    if (!sel || !sel.value) return { aplica: true, error: '⚠️ Maniobras: selecciona la cuenta de donde sale el pago.' };
+    return {
+        aplica: true, monto, cuentaId: sel.value,
+        etiqueta: window._etiquetaCuentaDeOption(sel) || 'Efectivo',
+        persona: document.getElementById(`${p}ManPersona`)?.value.trim() || '',
+        nota: document.getElementById(`${p}ManNota`)?.value.trim() || ''
+    };
+};
+
 window._buildSelectorCuentas = function(idSelect, soloDebito = false) {
     const cajas = soloDebito ? [] : StorageService.get('cuentasEfectivo', [{ id: 'efectivo', nombre: '💵 Efectivo Principal', saldo: 0 }]);
     
@@ -1112,7 +1154,13 @@ window.regresarRecepcionAPendiente = function(idRecepcion) {
             severidad: 'alerta', datos: { recepcion: rec, cantidad: cant }
         });
     }
-    alert(`✅ Listo. ${cant} unidad(es) salieron del inventario y la recepción volvió a Pendientes.`);
+    // 🚛 Aviso: si esta recepción tuvo maniobras, el gasto NO se elimina solo (queda como gasto independiente).
+    const _gastosVivos = StorageService.get('gastosOperativos', []);
+    const _manVigentes = (Array.isArray(rec.maniobras) ? rec.maniobras : []).filter(m => _gastosVivos.some(g => g.id === m.gastoId));
+    const _avisoManiobras = _manVigentes.length
+        ? `\n\n⚠️ AVISO: esta recepción tenía gasto de maniobras registrado por ${dinero(_manVigentes.reduce((t, m) => t + Number(m.monto || 0), 0))}. NO se eliminó. Si ya no aplica, bórralo desde Gastos (categoría Maniobras).`
+        : '';
+    alert(`✅ Listo. ${cant} unidad(es) salieron del inventario y la recepción volvió a Pendientes.` + _avisoManiobras);
     renderRecepciones();
     if (typeof window.renderInventario === 'function') window.renderInventario();
 };
@@ -1177,7 +1225,7 @@ function procesarRecepcionFisica(idRecepcion) {
 
     const html = `
     <div data-modal="recepcion-fisica" style="position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.65);z-index:9999;display:flex;align-items:center;justify-content:center;">
-        <div style="background:white;border-radius:12px;width:380px;padding:24px;box-shadow:0 20px 40px rgba(0,0,0,0.3);">
+        <div style="background:white;border-radius:12px;width:380px;max-width:94vw;max-height:92vh;overflow-y:auto;padding:24px;box-shadow:0 20px 40px rgba(0,0,0,0.3);">
             <h3 style="margin-top:0;color:#1e40af;margin-bottom:15px;">📥 Ingreso al Inventario</h3>
             
             <div style="background:#f8fafc;padding:12px;border-radius:8px;margin-bottom:15px;border:1px solid #e2e8f0;">
@@ -1201,6 +1249,8 @@ function procesarRecepcionFisica(idRecepcion) {
                     ${opcionesUbi}
                 </select>
             </div>
+
+            ${window._buildBloqueManiobras('rf')}
 
             <div style="display:flex;gap:10px;">
                 <button onclick="ejecutarRecepcionFisica(${idRecepcion})" style="flex:1;padding:12px;background:#16a34a;color:white;border:none;border-radius:6px;font-weight:bold;cursor:pointer;">✅ Recibir Mercancía</button>
@@ -1254,7 +1304,24 @@ window.ejecutarRecepcionFisica = function(idRecepcion) {
     let productos = StorageService.get("productos", []);
     let movimientosInventario = StorageService.get("movimientosInventario", []);
     const prod = productos.find(p => String(p.id) === String(rec.productoId));
-    
+
+    // 🚛 Maniobras (opcional): se registran ANTES de tocar inventario. Si algo falla, se aborta sin dejar nada a medias.
+    let gastoManiobras = null;
+    if (prod) {
+        const maniobras = window._leerBloqueManiobras('rf');
+        if (maniobras.error) return alert(maniobras.error);
+        if (maniobras.aplica) {
+            const rMan = window.registrarGastoManiobras({
+                monto: maniobras.monto, cuentaId: maniobras.cuentaId, etiqueta: maniobras.etiqueta,
+                descripcion: `Maniobras recepción — ${rec.productoNombre} (${rec.proveedor || 'proveedor'})` + (maniobras.persona ? ` · ${maniobras.persona}` : ''),
+                origen: 'recepcion_directa', ordenCompraId: null, folioOC: rec.folio || null, recepcionId: rec.id,
+                proveedor: rec.proveedor || '', persona: maniobras.persona, notas: maniobras.nota
+            });
+            if (!rMan.ok) return alert(`No se pudo registrar el gasto de maniobras: ${rMan.error}\n\nLa recepción NO se procesó. Nada se guardó.`);
+            gastoManiobras = rMan.gasto;
+        }
+    }
+
     if (prod) {
         // 1. Afectar Stock General
         prod.stock = (parseInt(prod.stock) || 0) + cantidad;
@@ -1302,6 +1369,9 @@ window.ejecutarRecepcionFisica = function(idRecepcion) {
     if (rec.cantidadPendiente === 0) rec.estatus = "Completado";
     rec.ubicacion = ubicacionRecepcion;
     rec.color = colorRecepcion;
+    if (gastoManiobras) {
+        rec.maniobras = [...(Array.isArray(rec.maniobras) ? rec.maniobras : []), { gastoId: gastoManiobras.id, monto: gastoManiobras.monto, fecha: gastoManiobras.fecha, cuenta: gastoManiobras.etiquetaCuenta, persona: gastoManiobras.persona || '', cantidad }];
+    }
 
     if (rec.esConsignacion) {
         _agregarConsignacionesActivasDesdeArticulos({
@@ -1339,7 +1409,7 @@ window.ejecutarRecepcionFisica = function(idRecepcion) {
     // ──────────────────────────────────────────────────────────────────────
 
     document.querySelector('[data-modal="recepcion-fisica"]').remove();
-    alert(`✅ Recepción procesada exitosamente.\nInventario sumado a la bodega: [${ubicacionRecepcion}].`);
+    alert(`✅ Recepción procesada exitosamente.\nInventario sumado a la bodega: [${ubicacionRecepcion}].` + (gastoManiobras ? `\n🚛 Gasto de maniobras registrado: ${dinero(gastoManiobras.monto)} (sale de ${gastoManiobras.etiquetaCuenta}).` : ''));
     renderRecepciones();
 };
 
@@ -2841,6 +2911,8 @@ function recibirOrdenCompra(id) {
           </div>
         </div>
 
+        ${window._buildBloqueManiobras('rec')}
+
         <!-- Notas recepción -->
         <div style="margin-bottom:18px;">
           <label style="font-size:13px;font-weight:bold;color:#374151;display:block;margin-bottom:6px;">📝 Observaciones de la recepción:</label>
@@ -3056,11 +3128,32 @@ function confirmarRecepcionOC(ocId) {
         }
     }
 
+    // 🚛 Maniobras (opcional): se valida ANTES de confirmar y se registra justo después, antes de tocar
+    // inventario, costos o pagos, para que cualquier falla aborte la recepción sin dejar nada a medias.
+    const maniobras = window._leerBloqueManiobras('rec');
+    if (maniobras.error) return alert(maniobras.error);
+    if (maniobras.aplica) {
+        const ctaMan = (typeof _resolverCuentaMovimiento === 'function') ? _resolverCuentaMovimiento(maniobras.cuentaId) : null;
+        if (!ctaMan || !ctaMan.ok) return alert(`⚠️ Maniobras: la cuenta "${maniobras.etiqueta}" no existe. Nada se guardó.`);
+    }
+
     // --- NUEVO: RESUMEN Y CONFIRMACIÓN DE RECEPCIÓN DE ORDEN DE COMPRA ---
     const formatoDinero = (val) => '$' + Number(val).toLocaleString('en-US', {minimumFractionDigits: 2});
-    const msjConfRec = `⚠️ RESUMEN DE OPERACIÓN - ¿CONFIRMAR RECEPCIÓN?\n\nOrden de Compra: ${oc.folio}\nProveedor: ${oc.proveedorNombre}\nTotal de unidades a ingresar: ${itemsRecibidos.reduce((s, a) => s + a.cantidadRec, 0)}\n${saldoFavorAplicado > 0.01 ? `Saldo a favor aplicado: ${formatoDinero(saldoFavorAplicado)}\n` : ''}Pago a registrar hoy: ${formatoDinero(montoPagado)}\n\n¿Deseas procesar la entrada al inventario y actualizar la OC?`;
+    const msjConfRec = `⚠️ RESUMEN DE OPERACIÓN - ¿CONFIRMAR RECEPCIÓN?\n\nOrden de Compra: ${oc.folio}\nProveedor: ${oc.proveedorNombre}\nTotal de unidades a ingresar: ${itemsRecibidos.reduce((s, a) => s + a.cantidadRec, 0)}\n${saldoFavorAplicado > 0.01 ? `Saldo a favor aplicado: ${formatoDinero(saldoFavorAplicado)}\n` : ''}Pago a registrar hoy: ${formatoDinero(montoPagado)}\n${maniobras.aplica ? `Maniobras (gasto): ${formatoDinero(maniobras.monto)} desde ${maniobras.etiqueta}\n` : ''}\n¿Deseas procesar la entrada al inventario y actualizar la OC?`;
     if (!confirm(msjConfRec)) return;
     // --- FIN DE CONFIRMACIÓN ---
+
+    let gastoManiobras = null;
+    if (maniobras.aplica) {
+        const rMan = window.registrarGastoManiobras({
+            monto: maniobras.monto, cuentaId: maniobras.cuentaId, etiqueta: maniobras.etiqueta,
+            descripcion: `Maniobras recepción OC ${oc.folio} — ${oc.proveedorNombre}` + (maniobras.persona ? ` (${maniobras.persona})` : ''),
+            origen: 'recepcion_oc', ordenCompraId: oc.id, folioOC: oc.folio, proveedor: oc.proveedorNombre,
+            persona: maniobras.persona, notas: maniobras.nota
+        });
+        if (!rMan.ok) return alert(`No se pudo registrar el gasto de maniobras: ${rMan.error}\n\nLa recepción NO se procesó. Nada se guardó.`);
+        gastoManiobras = rMan.gasto;
+    }
 
     // Historial de costos y ajuste de precios: solo despues de confirmar la recepcion.
     let productosCostos = StorageService.get('productos', []);
@@ -3349,6 +3442,11 @@ movimientosInventario = kardex;   // ✅ sincronizar global
     lista[idx].anticipoTransferidoBackOrder = anticipoDisponibleBackOrder;
     lista[idx].fechaRecepcion  = window.localISO(fechaRec);
     if (boId) lista[idx].backOrderId = boId;
+    const _regManiobras = gastoManiobras ? [{ gastoId: gastoManiobras.id, monto: gastoManiobras.monto, fecha: gastoManiobras.fecha, cuenta: gastoManiobras.etiquetaCuenta, persona: gastoManiobras.persona || '' }] : [];
+    if (_regManiobras.length) {
+        // Cada recepción (incluidas las parciales de back order) puede traer sus propias maniobras
+        lista[idx].maniobras = [...(Array.isArray(lista[idx].maniobras) ? lista[idx].maniobras : []), ..._regManiobras];
+    }
     StorageService.set('ordenesCompra', lista);
 
     // ── 6. Guardar compra para historial ───────────────────────
@@ -3371,7 +3469,8 @@ movimientosInventario = kardex;   // ✅ sincronizar global
         anticipoTransferidoBackOrder: anticipoDisponibleBackOrder,
         ordenCompraId: oc.id,
         esConsignacion: esConsignacionOC,
-        pago: metodoPago !== 'no' ? { monto: montoPagado, metodo: metodoPago, cuenta: cuentaPagoId, etiqueta: cuentaPagoEtiqueta } : null
+        pago: metodoPago !== 'no' ? { monto: montoPagado, metodo: metodoPago, cuenta: cuentaPagoId, etiqueta: cuentaPagoEtiqueta } : null,
+        maniobras: _regManiobras
     };
     const comprasList = StorageService.get('compras', []);
     comprasList.push(compraReg);

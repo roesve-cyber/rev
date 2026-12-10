@@ -246,6 +246,66 @@ function guardarGasto() {
     renderGestionGastos();
 }
 
+// ===== MANIOBRAS DE RECEPCIÓN (gasto ligado a una compra) =====
+// Lo usan los dos flujos de recepción de compras.js (orden de compra y compra directa). Crea un
+// gasto ESTÁNDAR (categoría "Maniobras") con el mismo patrón que guardarGasto: primero el egreso de
+// caja con _egresarCuenta y solo si salió se guarda el gasto, así que editar o eliminar ese gasto
+// después funciona igual que con cualquier otro. NO modifica el costo de los productos.
+// Devuelve { ok:true, gasto } o { ok:false, error } sin haber guardado nada.
+function _asegurarCategoriaManiobras() {
+    const cats = getCategoriasGasto();
+    if (cats.some(c => String(c.nombre || '').trim().toLowerCase() === 'maniobras')) return;
+    const nuevoId = cats.reduce((m, c) => Math.max(m, Number(c.id) || 0), 0) + 1;
+    StorageService.set('categoriasGasto', [...cats, { id: nuevoId, nombre: 'Maniobras', icono: '🚛', color: '#0ea5e9' }]);
+}
+
+function registrarGastoManiobras(d) {
+    d = d || {};
+    const monto = Number(d.monto) || 0;
+    if (!(monto > 0)) return { ok: false, error: 'El monto de las maniobras debe ser mayor a $0.' };
+    if (!d.cuentaId) return { ok: false, error: 'Selecciona la cuenta de donde sale el pago de las maniobras.' };
+    if (typeof window._egresarCuenta !== 'function' || typeof _resolverCuentaMovimiento !== 'function') {
+        return { ok: false, error: 'El módulo de caja no está disponible.' };
+    }
+    const cuenta = _resolverCuentaMovimiento(d.cuentaId);
+    if (!cuenta || !cuenta.ok) return { ok: false, error: `La cuenta "${d.etiqueta || d.cuentaId}" no existe.` };
+
+    const gastos = StorageService.get('gastosOperativos', []);
+    let id = Date.now();
+    while (gastos.some(g => g.id === id)) id++;
+    const gasto = {
+        id, categoria: 'Maniobras', descripcion: d.descripcion || 'Maniobras de recepción', monto,
+        fecha: d.fecha || window.obtenerHoyInputMX(),
+        cuentaDebito: d.cuentaId, etiquetaCuenta: d.etiqueta || '',
+        recurrente: false, periodicidad: 'mensual', ultimaVez: null,
+        // Liga con la compra: sirve para rastrear de dónde salió este gasto
+        origen: d.origen || 'recepcion', ordenCompraId: d.ordenCompraId ?? null, folioOC: d.folioOC || null,
+        recepcionId: d.recepcionId ?? null, proveedor: d.proveedor || '', persona: d.persona || '', notas: d.notas || ''
+    };
+
+    const idOp = `GASTO-${id}-INIT`;
+    const egresoOk = window._egresarCuenta({
+        monto, cuentaId: d.cuentaId, etiqueta: d.etiqueta,
+        concepto: `Gasto: Maniobras — ${gasto.descripcion}`, referencia: `GASTO-${id}`, idOperacion: idOp
+    });
+    if (!egresoOk) return { ok: false, error: `No se pudo registrar el egreso de caja para "${d.etiqueta || d.cuentaId}".` };
+    const mov = StorageService.get('movimientosCaja', []).find(m => m.idOperacion === idOp);
+    if (mov) gasto.movimientoCajaId = mov.id;
+
+    _asegurarCategoriaManiobras();
+    gastos.push(gasto);
+    StorageService.set('gastosOperativos', gastos);
+
+    if (window.AuditService?.log) {
+        window.AuditService.log({
+            accion: 'GASTO_MANIOBRAS_RECEPCION', modulo: 'Compras', entidad: 'gasto', entidadId: String(id),
+            detalle: `Maniobras registradas al recibir mercancía: ${gasto.descripcion} ($${monto.toFixed(2)} de ${gasto.etiquetaCuenta || gasto.cuentaDebito})`,
+            monto, severidad: 'info', datos: { gasto }
+        });
+    }
+    return { ok: true, gasto };
+}
+
 // ===== CORRECCIÓN DE GASTOS YA REGISTRADOS =====
 // Editar un gasto no solo cambia el registro en gastosOperativos: también
 // debe corregir el dinero que ya salió de la cuenta. El patrón es el mismo
@@ -744,6 +804,7 @@ function verificarGastosRecurrentes() {
 window.abrirRegistrarGasto = abrirRegistrarGasto;
 window.toggleRecurrente = toggleRecurrente;
 window.guardarGasto = guardarGasto;
+window.registrarGastoManiobras = registrarGastoManiobras;
 window.renderGestionGastos = renderGestionGastos;
 window.eliminarGasto = eliminarGasto;
 window.abrirEditarGasto = abrirEditarGasto;

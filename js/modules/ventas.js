@@ -5449,7 +5449,161 @@ window.renderPanelAutorizaciones = function() {
         </div>
     </div>`;
     cont.innerHTML = html;
+    _bovedaDespuesDeDibujar(cont);
 };
+
+// ===================== LIMPIEZA DE LA BÓVEDA: resueltas con más de 5 días =====================
+// ventasPendientes y abonosPendientes son UN solo documento cada uno y lo aprobado/rechazado nunca se
+// borraba: con el tiempo cada acción de la Bóveda movía cientos de KB de registros que ya no sirven
+// (y el documento se acercaba al límite de 1 MiB de Firestore). Aquí se deja a la vista solo lo
+// resuelto de los últimos BOVEDA_DIAS_RESUELTAS días; lo demás se ELIMINA (sin archivo: archivarlo
+// habría costado lecturas/escrituras recurrentes en cada dispositivo).
+//  - Las ventas y abonos aprobados siguen en ventasRegistradas y en los abonos de cada cuenta.
+//  - La primera limpieza la confirma el admin con un botón y descarga un respaldo en SU dispositivo
+//    (sin costo en Firebase). Después se repite sola, una vez al día, al abrir el panel.
+//  - Solo se tocan registros Aprobado/Rechazado: nunca Pendiente, Procesando ni Bloqueada.
+const BOVEDA_DIAS_RESUELTAS = 5;
+const BOVEDA_TABLAS_LIMPIEZA = ['ventasPendientes', 'abonosPendientes'];
+
+function _bovedaEsAdmin() {
+    try { return (JSON.parse(sessionStorage.getItem('sesionActiva') || '{}').rol) === 'admin'; } catch (e) { return false; }
+}
+function _bovedaIdDe(x) { return String((x && (x.idCuarentena || x.id)) || ''); }
+function _bovedaEstaResuelta(x) {
+    const e = String((x && (x.estado || x.status || x.estatus)) || '').trim().toLowerCase();
+    return e === 'aprobado' || e === 'rechazado';
+}
+function _bovedaFechaMs(v) {
+    if (v === null || v === undefined || v === '') return null;
+    if (v instanceof Date) return isNaN(v) ? null : v.getTime();
+    if (typeof v === 'number') return (v > 1e12 && v < 4e12) ? v : null;   // solo marcas de tiempo en milisegundos
+    const s = String(v).trim();
+    const dmy = s.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})/);
+    if (dmy) { const d = new Date(Number(dmy[3]), Number(dmy[2]) - 1, Number(dmy[1])); return isNaN(d) ? null : d.getTime(); }
+    const t = Date.parse(s);
+    return Number.isNaN(t) ? null : t;
+}
+// Fecha para decidir si ya es vieja: la de resolución si existe; si no, la MÁS RECIENTE entre las fechas
+// de captura (y la marca de creación del registro), para no borrar algo reciente que se resolvió por una ruta sin fecha.
+function _bovedaFechaReferenciaMs(x) {
+    const res = _bovedaFechaMs(x.fechaResolucionIso);
+    if (res !== null) return res;
+    const fechas = [x.fechaCapturaIso, x.fechaAbonoIso, x.fechaAbonoRaw, x.fechaIso, x.datosVenta?.fechaIso,
+        Array.isArray(x.args) ? x.args[7] : null, x.fecha, x.fechaCaptura, x.fechaAbonoStr, x.idCuarentena, x.id]
+        .map(_bovedaFechaMs).filter(n => n !== null);
+    return fechas.length ? Math.max(...fechas) : null;
+}
+function _bovedaEsVieja(x, ahoraMs) {
+    const ref = _bovedaFechaReferenciaMs(x);
+    if (ref === null) return true;   // resuelto y sin ninguna fecha: no es reciente
+    return ref < (ahoraMs - BOVEDA_DIAS_RESUELTAS * 86400000);
+}
+function _bovedaCandidatosLimpieza() {
+    const ahora = Date.now();
+    const out = {};
+    BOVEDA_TABLAS_LIMPIEZA.forEach(key => {
+        const lista = StorageService.get(key, []);
+        out[key] = (Array.isArray(lista) ? lista : [])
+            .filter(x => x && typeof x === 'object' && _bovedaIdDe(x) && _bovedaEstaResuelta(x) && _bovedaEsVieja(x, ahora));
+    });
+    return out;
+}
+function _bovedaDescargarRespaldo(cands) {
+    try {
+        const hoy = new Date();
+        const stamp = `${hoy.getFullYear()}-${String(hoy.getMonth() + 1).padStart(2, '0')}-${String(hoy.getDate()).padStart(2, '0')}`;
+        const blob = new Blob([JSON.stringify({ generado: hoy.toISOString(), diasConservados: BOVEDA_DIAS_RESUELTAS, ...cands }, null, 1)], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `respaldo-boveda-${stamp}.json`;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+        return true;
+    } catch (e) { console.warn('No se pudo descargar el respaldo de la Bóveda:', e); return false; }
+}
+
+let _bovedaLimpiando = false;
+// desdeBoton = true solo cuando el admin toca el botón del aviso (primera vez: confirma y descarga el respaldo).
+window.limpiarBovedaResuelta = async function (desdeBoton) {
+    if (_bovedaLimpiando) return { ok: false, motivo: 'en curso' };
+    if (!_bovedaEsAdmin() || !window._firebaseActivo || !window._db) return { ok: false, motivo: 'sin permiso o sin nube' };
+    const cands = _bovedaCandidatosLimpieza();
+    const total = BOVEDA_TABLAS_LIMPIEZA.reduce((t, k) => t + cands[k].length, 0);
+    if (!total) return { ok: true, total: 0, resumen: {} };
+    const aprobada = localStorage.getItem('bovedaLimpiezaAprobada') === '1';
+    if (!aprobada && desdeBoton !== true) return { ok: false, motivo: 'requiere aprobación del admin' };
+    _bovedaLimpiando = true;
+    try {
+        if (!aprobada) {
+            _bovedaDescargarRespaldo(cands);                       // respaldo ANTES de borrar
+            localStorage.setItem('bovedaLimpiezaAprobada', '1');
+        }
+        const ahora = Date.now();
+        const resumen = {};
+        let fallo = false;
+        for (const key of BOVEDA_TABLAS_LIMPIEZA) {
+            const ids = cands[key].map(_bovedaIdDe).filter(Boolean);
+            if (!ids.length) { resumen[key] = 0; continue; }
+            // Se vuelve a comprobar con el dato del servidor: solo se quita lo que sigue resuelto y viejo
+            const r = await StorageService.removeVariosAtomo(key, ids, x => _bovedaEstaResuelta(x) && _bovedaEsVieja(x, ahora));
+            resumen[key] = r.ok ? r.removidos.length : 0;
+            if (!r.ok) fallo = true;
+        }
+        if (window.AuditService?.log) {
+            const folios = [];
+            cands.ventasPendientes.forEach(v => folios.push(_authFolioVentaPendiente(v)));
+            window.AuditService.log({
+                accion: 'BOVEDA_LIMPIEZA_RESUELTAS', modulo: 'Bóveda', entidad: 'boveda', entidadId: 'limpieza',
+                detalle: `Se eliminaron ${resumen.ventasPendientes || 0} venta(s) y ${resumen.abonosPendientes || 0} abono(s) resueltos de hace más de ${BOVEDA_DIAS_RESUELTAS} días de la Bóveda.`,
+                severidad: 'info', datos: { resumen, foliosVentas: folios.filter(Boolean).slice(0, 200) }
+            });
+        }
+        return { ok: !fallo, total, resumen };
+    } finally {
+        _bovedaLimpiando = false;
+    }
+};
+
+async function _bovedaLimpiezaDesdeBoton() {
+    const btn = document.getElementById('btnLimpiarBoveda');
+    if (btn) { btn.disabled = true; btn.textContent = 'Limpiando...'; }
+    const r = await window.limpiarBovedaResuelta(true);
+    if (r && r.ok) {
+        alert(`🧹 Listo. Se eliminaron ${r.resumen.ventasPendientes || 0} venta(s) y ${r.resumen.abonosPendientes || 0} abono(s) resueltos.\n\nSe descargó un respaldo en este dispositivo. En adelante la limpieza se hará sola, una vez al día.`);
+    } else {
+        alert('No se pudo completar la limpieza (sin conexión o sin permiso). Se reintentará al volver a abrir la Bóveda.');
+    }
+    if (typeof renderPanelAutorizaciones === 'function') renderPanelAutorizaciones();
+}
+window._bovedaLimpiezaDesdeBoton = _bovedaLimpiezaDesdeBoton;
+
+// Después de dibujar el panel: o muestra el aviso (primera vez) o limpia sola una vez al día.
+function _bovedaDespuesDeDibujar(cont) {
+    try {
+        if (!_bovedaEsAdmin()) return;
+        const cands = _bovedaCandidatosLimpieza();
+        const nV = cands.ventasPendientes.length, nA = cands.abonosPendientes.length;
+        if (!nV && !nA) return;
+        if (localStorage.getItem('bovedaLimpiezaAprobada') === '1') {
+            const hoy = new Date().toISOString().slice(0, 10);
+            if (localStorage.getItem('bovedaLimpiezaUltima') === hoy) return;
+            localStorage.setItem('bovedaLimpiezaUltima', hoy);
+            setTimeout(async () => {
+                const r = await window.limpiarBovedaResuelta(false);
+                const hayModal = !!document.querySelector('[data-modal]');
+                if (r && r.ok && r.total && cont.isConnected && !hayModal && typeof renderPanelAutorizaciones === 'function') renderPanelAutorizaciones();
+            }, 1500);
+            return;
+        }
+        cont.insertAdjacentHTML('afterbegin', `
+            <div style="margin:0 0 14px;padding:14px;background:#fef9c3;border:1px solid #fde047;border-radius:10px;">
+                <b>🧹 La Bóveda tiene ${nV} venta(s) y ${nA} abono(s) ya resueltos de hace más de ${BOVEDA_DIAS_RESUELTAS} días.</b>
+                <p style="margin:6px 0 10px;font-size:13px;color:#713f12;">Limpiarlos hace la Bóveda más rápida. Las ventas y abonos aprobados siguen en sus cuentas y reportes.
+                Se descargará un respaldo en este dispositivo antes de borrar, y en adelante se limpiará sola una vez al día.</p>
+                <button id="btnLimpiarBoveda" onclick="_bovedaLimpiezaDesdeBoton()" style="background:#ca8a04;color:white;border:none;padding:9px 16px;border-radius:8px;font-weight:bold;cursor:pointer;">Limpiar y descargar respaldo</button>
+            </div>`);
+    } catch (e) { console.warn('Aviso de limpieza de la Bóveda:', e); }
+}
 
 // 2. VENTANA DE REVISIN AVANZADA Y EDICIN DE VENTAS
 function _authFolioVentaPendiente(v) {
@@ -6030,9 +6184,12 @@ async function _aprobarVentaCuarentenaAsync(index) {
     
     alert("Venta corregida y autorizada de forma silenciosa.\n\nEl sistema financiero ha sido actualizado. El cajero podrá generar el ticket definitivo desde la opción 'Reimprimir Ticket' si el cliente lo requiere.");
     if (typeof renderPanelAutorizaciones === 'function') renderPanelAutorizaciones();
-    if (typeof renderApartados === 'function') renderApartados();
-    if (typeof renderCuentasXCobrar === 'function') renderCuentasXCobrar();
-    if (typeof renderAbonosDirectos === 'function') renderAbonosDirectos();
+    // Antes se redibujaban estas 3 pantallas completas aunque no estuvieran a la vista; navA ya las
+    // vuelve a dibujar cuando se abren, así que solo se redibuja la que está visible.
+    const _visible = (id) => { const el = document.getElementById(id); return !!el && !el.classList.contains('oculto'); };
+    if (_visible('apartados') && typeof renderApartados === 'function') renderApartados();
+    if (_visible('cuentasxcobrar') && typeof renderCuentasXCobrar === 'function') renderCuentasXCobrar();
+    if (_visible('abonosdirectos') && typeof renderAbonosDirectos === 'function') renderAbonosDirectos();
 }
 
 window.rechazarVentaCuarentena = function(index) {
