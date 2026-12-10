@@ -279,6 +279,15 @@
         const destinoDebito = cuentaEsDebito(destino);
         const transferencia = esTransferenciaInterna(mov, txt);
 
+        // Préstamos (prestamos.js): salida = "Préstamo otorgado" (ref PRESTAMO-<id>),
+        // entrada = "Abono de préstamo" (ref ABONO-PRESTAMO-...). Van ANTES del resto: el
+        // abono de préstamo trae la palabra "abono" y caía como "Abonos credito".
+        const refUp = String(mov.referencia || '').toUpperCase();
+        const esPrestamo = refUp.startsWith('PRESTAMO-') || refUp.startsWith('ABONO-PRESTAMO-') ||
+            txt.includes('préstamo otorgado') || txt.includes('prestamo otorgado') ||
+            txt.includes('abono de préstamo') || txt.includes('abono de prestamo');
+        if (esPrestamo) return tipo === 'ingreso' ? 'Cobro de préstamos' : 'Préstamos otorgados';
+
         if (tipo === 'ingreso') {
             if (transferencia || destinoDebito) return 'Transferencias';
             if (txt.includes('abono a apartado') || txt.includes('abn-apt') || txt.includes('apartado')) return 'Apartados';
@@ -301,7 +310,7 @@
         ) return 'Pago de tarjeta / MSI';
         if (txt.includes('cancel') || txt.includes('devolucion') || txt.includes('reembolso')) return 'Cancelaciones/devoluciones';
         if (txt.includes('consign')) return 'Consignacion';
-        return 'Egresos por identificar';
+        return 'Otros egresos';
     }
 
     const UBICACION_FIJA_CORTE_KEY = 'corteCajaUbicacionFija';
@@ -759,7 +768,7 @@
     function renderCategorias(resumen) {
         const rows = resumen.porCategoria.map(c => `
             <tr>
-                <td style="padding:9px;border-bottom:1px solid #f1f5f9;">${esc(c.categoria)}</td>
+                <td style="padding:9px;border-bottom:1px solid #f1f5f9;">${esc(_nombreOrigenCorte(c.categoria, c.egresos > c.ingresos ? 'egreso' : 'ingreso'))}</td>
                 <td style="padding:9px;text-align:right;border-bottom:1px solid #f1f5f9;color:#15803d;font-weight:800;">${dinero(c.ingresos)}</td>
                 <td style="padding:9px;text-align:right;border-bottom:1px solid #f1f5f9;color:#b91c1c;font-weight:800;">${dinero(c.egresos)}</td>
                 <td style="padding:9px;text-align:center;border-bottom:1px solid #f1f5f9;">${c.movimientos}</td>
@@ -1631,13 +1640,41 @@
         document.body.insertAdjacentHTML('beforeend', html);
     };
 
+    // Nombre legible por sentido del movimiento (cortes ya guardados traen los nombres viejos).
+    function _nombreOrigenCorte(categoria, sentido) {
+        const c = String(categoria || '');
+        if (c === 'Egresos por identificar' || c === 'Otros egresos') return 'Otros egresos';
+        if (c === 'Transferencias') return sentido === 'ingreso' ? 'Transferencias recibidas' : 'Transferencias enviadas a otras cuentas';
+        return c;
+    }
+
+    // Bloques (no tabla) para que se vean igual en hoja y en la imagen de celular:
+    // una sección de INGRESOS y otra de EGRESOS, cada una con su total.
+    function _seccionOrigenCorte(titulo, sentido, resumenCategorias, color, fondo) {
+        const campo = sentido === 'ingreso' ? 'ingresos' : 'egresos';
+        const filas = (resumenCategorias || [])
+            .filter(c => Number(c[campo] || 0) > 0.004)
+            .sort((a, b) => Number(b[campo]) - Number(a[campo]));
+        const total = filas.reduce((sum, c) => sum + Number(c[campo] || 0), 0);
+        const signo = sentido === 'ingreso' ? '+' : '−';
+        const cuerpo = filas.length ? filas.map(c => `
+            <div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:9px 12px;border-bottom:1px solid #e5e7eb;">
+                <span style="font-size:14px;">${esc(_nombreOrigenCorte(c.categoria, sentido))}</span>
+                <span style="font-size:15px;font-weight:800;color:${color};white-space:nowrap;">${dinero(c[campo])}</span>
+            </div>`).join('') : `<div style="padding:10px 12px;font-size:13px;color:#6b7280;">Sin ${sentido === 'ingreso' ? 'ingresos' : 'egresos'} en este corte.</div>`;
+        return `
+            <div style="border:1px solid #d1d5db;border-radius:8px;overflow:hidden;margin-bottom:12px;">
+                <div style="background:${fondo};color:${color};padding:9px 12px;font-weight:900;font-size:14px;display:flex;justify-content:space-between;align-items:baseline;gap:12px;">
+                    <span>${titulo}</span>
+                    <span>${signo} ${dinero(total)}</span>
+                </div>
+                ${cuerpo}
+            </div>`;
+    }
+
     function htmlCorte(corte) {
-        const cats = (corte.resumenCategorias || []).map(c => `
-            <tr>
-                <td style="padding:5px;border-bottom:1px solid #ddd;">${esc(c.categoria)}</td>
-                <td style="padding:5px;text-align:right;border-bottom:1px solid #ddd;">${dinero(c.ingresos)}</td>
-                <td style="padding:5px;text-align:right;border-bottom:1px solid #ddd;">${dinero(c.egresos)}</td>
-            </tr>`).join('');
+        const cats = _seccionOrigenCorte('ENTRADAS DE DINERO (Ingresos)', 'ingreso', corte.resumenCategorias, '#15803d', '#dcfce7')
+            + _seccionOrigenCorte('SALIDAS DE DINERO (Egresos)', 'egreso', corte.resumenCategorias, '#b91c1c', '#fee2e2');
         const hayConteo = Number(corte.totalDenominaciones || 0) > 0 || Number(corte.totalReal || 0) > 0;
         const diferencia = Number(corte.diferencia || 0);
         const colorDiferencia = Math.abs(diferencia) < 0.005 ? '#15803d' : '#b91c1c';
@@ -1681,11 +1718,8 @@
                     </tbody>
                 </table>` : ''}
 
-                <h4 style="margin:10px 0 6px;">Resumen por origen</h4>
-                <table style="width:100%;border-collapse:collapse;font-size:12px;margin-bottom:12px;">
-                    <thead><tr><th style="text-align:left;padding:5px;border-bottom:1px solid #ddd;">Origen</th><th style="text-align:right;padding:5px;border-bottom:1px solid #ddd;">Ingresos</th><th style="text-align:right;padding:5px;border-bottom:1px solid #ddd;">Egresos</th></tr></thead>
-                    <tbody>${cats || '<tr><td colspan="3" style="padding:8px;text-align:center;">Sin movimientos</td></tr>'}</tbody>
-                </table>
+                <h4 style="margin:10px 0 8px;">¿De dónde entró y a dónde salió el dinero?</h4>
+                ${cats}
                 ${corte.observaciones ? `<p style="font-size:12px;"><b>Observaciones:</b> ${esc(corte.observaciones)}</p>` : ''}
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:40px;margin-top:45px;font-size:12px;text-align:center;">
                     <div style="border-top:1px solid #111;padding-top:8px;">Entrega caja</div>
