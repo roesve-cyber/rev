@@ -1295,28 +1295,58 @@
         const retirar = new Set((retirarIds || []).map(String));
         const cortesRaw = StorageService.get('cortesCaja', []);
         const cortes = Array.isArray(cortesRaw) ? cortesRaw : [];
+        const usuario = document.getElementById('nombreUsuarioActivo')?.textContent?.trim() || 'Usuario';
         const afectados = [];
-        cortes.forEach(corte => {
-            const movs = Array.isArray(corte.movimientos) ? corte.movimientos : [];
-            const tocaActualizar = movs.some(m => String(m.id) === String(id));
-            const tocaRetirar = movs.some(m => retirar.has(String(m.id)));
-            if (!tocaActualizar && !tocaRetirar) return;
-            const antes = { ingresos: corte.ingresos, egresos: corte.egresos, saldoFinalSistema: corte.saldoFinalSistema };
-            corte.movimientos = movs
-                .filter(m => !retirar.has(String(m.id)))
-                .map(m => String(m.id) === String(id) ? Object.assign({}, m, cambios || {}) : m);
-            // El resumen se recalcula sobre lo que queda; "disponibles" nunca debe quedar por encima.
-            corte.movimientosDisponibles = Math.min(Number(corte.movimientosDisponibles || 0), corte.movimientos.length + Number(corte.movimientosExcluidos || 0));
-            recalcularCorteGuardado(corte);
-            corte.modificaciones = Array.isArray(corte.modificaciones) ? corte.modificaciones : [];
-            corte.modificaciones.push({
-                fecha: localIso(new Date()),
-                accion: 'MOVIMIENTO_CORREGIDO_EN_ORIGEN',
-                usuario: document.getElementById('nombreUsuarioActivo')?.textContent?.trim() || 'Usuario',
-                movimientos: [{ id: String(id), cambios: cambios || {}, retirados: Array.from(retirar) }]
+        const huboCambio = new Set();
+
+        // Cada cuenta se procesa en orden cronológico: si un corte cambia su saldo final, el
+        // saldo inicial del corte siguiente (que se fijó al guardar el anterior) se desplaza
+        // lo mismo, así la cadena de cortes sigue cuadrando.
+        const porCuenta = {};
+        cortes.forEach(c => { (porCuenta[String(c.cuentaId)] = porCuenta[String(c.cuentaId)] || []).push(c); });
+        Object.keys(porCuenta).forEach(cuentaId => {
+            const lista = porCuenta[cuentaId].sort((x, y) => {
+                const fx = parseFechaLocal(x.fechaFin || x.fechaCreacion, true);
+                const fy = parseFechaLocal(y.fechaFin || y.fechaCreacion, true);
+                if (fx - fy !== 0) return fx - fy;
+                return String(x.fechaCreacion || '').localeCompare(String(y.fechaCreacion || ''));
             });
-            propagarSaldoFinalCorteCorregido(corte);
-            afectados.push({ folio: corte.folio, antes, despues: { ingresos: corte.ingresos, egresos: corte.egresos, saldoFinalSistema: corte.saldoFinalSistema, diferencia: corte.diferencia } });
+            let acarreo = 0;
+            lista.forEach(corte => {
+                const movs = Array.isArray(corte.movimientos) ? corte.movimientos : [];
+                const tocaActualizar = movs.some(m => String(m.id) === String(id));
+                const tocaRetirar = movs.some(m => retirar.has(String(m.id)));
+                if (!tocaActualizar && !tocaRetirar && Math.abs(acarreo) < 0.005) return;
+
+                const antes = { ingresos: corte.ingresos, egresos: corte.egresos, saldoInicial: corte.saldoInicial, saldoFinalSistema: corte.saldoFinalSistema };
+                if (tocaActualizar || tocaRetirar) {
+                    corte.movimientos = movs
+                        .filter(m => !retirar.has(String(m.id)))
+                        .map(m => String(m.id) === String(id) ? Object.assign({}, m, cambios || {}) : m);
+                    corte.movimientosDisponibles = Math.min(Number(corte.movimientosDisponibles || 0), corte.movimientos.length + Number(corte.movimientosExcluidos || 0));
+                }
+                if (Math.abs(acarreo) >= 0.005) {
+                    corte.saldoInicial = Number((Number(corte.saldoInicial || 0) + acarreo).toFixed(2));
+                    if (corte.saldoInicialManual != null) corte.saldoInicialManual = Number((Number(corte.saldoInicialManual || 0) + acarreo).toFixed(2));
+                }
+                recalcularCorteGuardado(corte);
+                corte.modificaciones = Array.isArray(corte.modificaciones) ? corte.modificaciones : [];
+                corte.modificaciones.push({
+                    fecha: localIso(new Date()),
+                    accion: (tocaActualizar || tocaRetirar) ? 'MOVIMIENTO_CORREGIDO_EN_ORIGEN' : 'SALDO_INICIAL_AJUSTADO_POR_CORRECCION_ANTERIOR',
+                    usuario,
+                    movimientos: (tocaActualizar || tocaRetirar) ? [{ id: String(id), cambios: cambios || {}, retirados: Array.from(retirar) }] : [],
+                    acarreoSaldoInicial: Number(acarreo.toFixed(2))
+                });
+                acarreo = Number((Number(corte.saldoFinalSistema) - Number(antes.saldoFinalSistema)).toFixed(2));
+                huboCambio.add(corte.folio);
+                afectados.push({ folio: corte.folio, antes, despues: { ingresos: corte.ingresos, egresos: corte.egresos, saldoInicial: corte.saldoInicial, saldoFinalSistema: corte.saldoFinalSistema, diferencia: corte.diferencia } });
+            });
+            // El saldo final del último corte ES el saldo inicial vigente del siguiente corte de esa cuenta.
+            if (acarreo !== 0 || lista.some(c => huboCambio.has(c.folio))) {
+                const ultimo = lista[lista.length - 1];
+                if (huboCambio.has(ultimo.folio)) propagarSaldoFinalCorteCorregido(ultimo);
+            }
         });
         if (afectados.length) StorageService.set('cortesCaja', cortes);
         return afectados;

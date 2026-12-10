@@ -350,7 +350,9 @@ function guardarEdicionGasto(id) {
     const sinCambios = categoria === gastoAnterior.categoria && descripcion === gastoAnterior.descripcion &&
         monto === Number(gastoAnterior.monto) && fecha === gastoAnterior.fecha && cuentaId === gastoAnterior.cuentaDebito &&
         recurrente === !!gastoAnterior.recurrente && (!recurrente || periodicidad === gastoAnterior.periodicidad);
-    if (sinCambios) { alert('No hay cambios que guardar.'); return; }
+    // Si una corrección vieja dejó movimientos de reversión/reaplicación, guardar sin cambios sirve para limpiarlos.
+    const hayCadena = StorageService.get('movimientosCaja', []).some(m => String(m.referencia || '') === `GASTO-${id}` && String(m.idOperacion || '').includes(`GASTO-${id}-CORR-`));
+    if (sinCambios && !hayCadena) { alert('No hay cambios que guardar.'); return; }
 
     const msjConfBase = `⚠️ CONFIRMAR CORRECCIÓN DE GASTO\n\n` +
         `ANTES:\n${gastoAnterior.categoria} — ${gastoAnterior.descripcion}\n${formatoDinero(gastoAnterior.monto)} de ${gastoAnterior.etiquetaCuenta || gastoAnterior.cuentaDebito}\n\n` +
