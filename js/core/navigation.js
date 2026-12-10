@@ -182,6 +182,7 @@ window.navA = function(vistaId, isPopState = false) {
         if (vistaId === 'estados-financieros' && typeof renderEstadosFinancieros === 'function') renderEstadosFinancieros();
         if (vistaId === 'reestructura-plazo' && typeof renderReestructuraPlazo === 'function') renderReestructuraPlazo();
         if (vistaId === 'vendedores' && typeof renderGestionVendedores === 'function') renderGestionVendedores();
+        if (vistaId === 'mis-comisiones' && typeof renderMisComisiones === 'function') renderMisComisiones();
         if (vistaId === 'descuentos' && typeof renderGestionDescuentos === 'function') renderGestionDescuentos();
         if (vistaId === 'ubicaciones' && typeof renderUbicaciones === 'function') renderUbicaciones();
         if (vistaId === 'usuarios' && typeof renderGestionUsuarios === 'function') renderGestionUsuarios();
