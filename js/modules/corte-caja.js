@@ -279,15 +279,6 @@
         const destinoDebito = cuentaEsDebito(destino);
         const transferencia = esTransferenciaInterna(mov, txt);
 
-        // Préstamos (prestamos.js): salida = "Préstamo otorgado" (ref PRESTAMO-<id>),
-        // entrada = "Abono de préstamo" (ref ABONO-PRESTAMO-...). Van ANTES del resto: el
-        // abono de préstamo trae la palabra "abono" y caía como "Abonos credito".
-        const refUp = String(mov.referencia || '').toUpperCase();
-        const esPrestamo = refUp.startsWith('PRESTAMO-') || refUp.startsWith('ABONO-PRESTAMO-') ||
-            txt.includes('préstamo otorgado') || txt.includes('prestamo otorgado') ||
-            txt.includes('abono de préstamo') || txt.includes('abono de prestamo');
-        if (esPrestamo) return tipo === 'ingreso' ? 'Cobro de préstamos' : 'Préstamos otorgados';
-
         if (tipo === 'ingreso') {
             if (transferencia || destinoDebito) return 'Transferencias';
             if (txt.includes('abono a apartado') || txt.includes('abn-apt') || txt.includes('apartado')) return 'Apartados';
@@ -1295,6 +1286,41 @@
         corte.diferencia = Number((Number(corte.totalReal || 0) - Number(corte.saldoFinalSistema || 0)).toFixed(2));
         return corte;
     }
+
+    // 🔧 Cuando un movimiento de caja se CORRIGE en su origen (p. ej. un gasto), los cortes
+    // guardados que ya lo incluían traen una COPIA con los datos viejos. Esta función corrige
+    // esa copia (y saca las que se hayan consolidado), recalcula el corte y, si es el último
+    // de su cuenta, actualiza el saldo inicial vigente del siguiente. No crea movimientos.
+    window.corteCajaSincronizarMovimiento = function({ id, cambios, retirarIds }) {
+        const retirar = new Set((retirarIds || []).map(String));
+        const cortesRaw = StorageService.get('cortesCaja', []);
+        const cortes = Array.isArray(cortesRaw) ? cortesRaw : [];
+        const afectados = [];
+        cortes.forEach(corte => {
+            const movs = Array.isArray(corte.movimientos) ? corte.movimientos : [];
+            const tocaActualizar = movs.some(m => String(m.id) === String(id));
+            const tocaRetirar = movs.some(m => retirar.has(String(m.id)));
+            if (!tocaActualizar && !tocaRetirar) return;
+            const antes = { ingresos: corte.ingresos, egresos: corte.egresos, saldoFinalSistema: corte.saldoFinalSistema };
+            corte.movimientos = movs
+                .filter(m => !retirar.has(String(m.id)))
+                .map(m => String(m.id) === String(id) ? Object.assign({}, m, cambios || {}) : m);
+            // El resumen se recalcula sobre lo que queda; "disponibles" nunca debe quedar por encima.
+            corte.movimientosDisponibles = Math.min(Number(corte.movimientosDisponibles || 0), corte.movimientos.length + Number(corte.movimientosExcluidos || 0));
+            recalcularCorteGuardado(corte);
+            corte.modificaciones = Array.isArray(corte.modificaciones) ? corte.modificaciones : [];
+            corte.modificaciones.push({
+                fecha: localIso(new Date()),
+                accion: 'MOVIMIENTO_CORREGIDO_EN_ORIGEN',
+                usuario: document.getElementById('nombreUsuarioActivo')?.textContent?.trim() || 'Usuario',
+                movimientos: [{ id: String(id), cambios: cambios || {}, retirados: Array.from(retirar) }]
+            });
+            propagarSaldoFinalCorteCorregido(corte);
+            afectados.push({ folio: corte.folio, antes, despues: { ingresos: corte.ingresos, egresos: corte.egresos, saldoFinalSistema: corte.saldoFinalSistema, diferencia: corte.diferencia } });
+        });
+        if (afectados.length) StorageService.set('cortesCaja', cortes);
+        return afectados;
+    };
 
     function reclasificarCortesGuardados() {
         const cortesRaw = StorageService.get('cortesCaja', []);

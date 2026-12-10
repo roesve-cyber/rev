@@ -3093,10 +3093,21 @@ function _bancosHayCorteCerradoDesde(cuentaId, fechaLimiteSolo) {
 
 window.guardarEdicionTransferencia = function(idOperacion) {
     const movimientos = StorageService.get("movimientosCaja", []);
-    const legs = movimientos.filter(m => _claveTransferencia(m) === idOperacion && _esLegTransferencia(m));
+    // Una corrección vieja (reversión + reaplicación) dejó movimientos con idOperacion <id>-CORR-...;
+    // si el usuario abrió justo ese grupo, se trabaja sobre la transferencia RAÍZ (<id>).
+    const idAbierto = idOperacion;
+    idOperacion = String(idAbierto).split('-CORR-')[0];
+    const marcaCadena = `${idOperacion}-CORR-`;
+    const esDeCadena = (m) => String(m.idOperacion || '').includes(marcaCadena);
+    const legsOriginales = movimientos.filter(m => _claveTransferencia(m) === idOperacion && _esLegTransferencia(m));
+    // Se prefieren las patas ORIGINALES; si ya no existen, se usan las que dejó la corrección (grupo abierto).
+    const legs = legsOriginales.length >= 2
+        ? legsOriginales
+        : movimientos.filter(m => _claveTransferencia(m) === idAbierto && _esLegTransferencia(m));
     const egresoAnterior = legs.find(m => String(m.tipo || '').toLowerCase() === 'egreso');
     const ingresoAnterior = legs.find(m => String(m.tipo || '').toLowerCase() === 'ingreso');
     if (!egresoAnterior || !ingresoAnterior) return alert('⚠️ No se encontraron los movimientos originales.');
+    const cadena = movimientos.filter(m => String(m.referencia || '') === idOperacion && esDeCadena(m) && m.id !== egresoAnterior.id && m.id !== ingresoAnterior.id);
     egresoAnterior.etiquetaCuenta = egresoAnterior.etiquetaCuenta || egresoAnterior.cuenta;
     ingresoAnterior.etiquetaCuenta = ingresoAnterior.etiquetaCuenta || ingresoAnterior.cuenta;
 
@@ -3121,234 +3132,131 @@ window.guardarEdicionTransferencia = function(idOperacion) {
     const destinoAnteriorVal = _bancosValorSelectorDeMovimiento(selD, ingresoAnterior) ?? ingresoAnterior.cuenta;
     const sinCambios = nuevoOrigen === origenAnteriorVal && nuevoDestino === destinoAnteriorVal &&
         nuevoMonto === Number(egresoAnterior.monto) && fechaRaw === String(egresoAnterior.fecha).split('T')[0];
-    if (sinCambios) return alert('No hay cambios que guardar.');
+    if (sinCambios && !cadena.length) return alert('No hay cambios que guardar.');
 
-    // 🔎 Opción C: decidir si es seguro editar en sitio (2 movimientos) o si
-    // hace falta el camino de reversión + reaplicación (4 movimientos)
-    // porque ya existe un corte de caja cerrado que se vería descuadrado.
-    const fechaOriginalSolo = _bancosFechaSolo(egresoAnterior.fecha);
-    const fechaLimiteSolo = (fechaOriginalSolo && fechaOriginalSolo < fechaRaw) ? fechaOriginalSolo : fechaRaw;
-    // 🛡️ Los cortes guardan cuentaId = id de caja o NOMBRE del banco, no el idCuenta del movimiento:
-    // se usa el valor del selector para que un corte cerrado de un banco sí se detecte.
-    const cuentasAfectadas = [...new Set([origenAnteriorVal, destinoAnteriorVal, nuevoOrigen, nuevoDestino])];
-    // Si no hay fecha original confiable, no podemos garantizar que sea
-    // seguro editar en sitio -- por seguridad, se fuerza el camino de 4
-    // movimientos (igual que si hubiera un corte cerrado de por medio).
-    let corteBloqueante = fechaOriginalSolo ? null : { folio: '(fecha original no disponible)', fechaFin: '—' };
-    if (fechaOriginalSolo) {
-        for (const cid of cuentasAfectadas) {
-            const c = _bancosHayCorteCerradoDesde(cid, fechaLimiteSolo);
-            if (c) { corteBloqueante = c; break; }
-        }
-    }
-    const debeUsarReversion = !!corteBloqueante;
-
-    const mensajeBase = `CONFIRMAR CORRECCIÓN\n\nANTES: ${dinero(egresoAnterior.monto)} de ${egresoAnterior.etiquetaCuenta} → ${ingresoAnterior.etiquetaCuenta}\nDESPUÉS: ${dinero(nuevoMonto)} de ${nombreOrigenFull} → ${nombreDestinoFull}`;
-    const mensajeExtra = debeUsarReversion
-        ? `\n\n⚠️ Ya existe un corte de caja cerrado (folio ${corteBloqueante.folio || '-'}, hasta ${corteBloqueante.fechaFin}) que cubre una de las cuentas involucradas. Para no descuadrarlo, la corrección se hará con 4 MOVIMIENTOS (reversión del monto anterior + reaplicación del nuevo).`
-        : `\n\nNo hay ningún corte de caja cerrado que se vea afectado, así que la corrección editará DIRECTAMENTE el movimiento original — sin movimientos adicionales.`;
-    if (!confirm(mensajeBase + mensajeExtra + '\n\n¿Continuar?')) return;
-
-    if (typeof window._egresarCuenta !== 'function' || typeof window._ingresarCuenta !== 'function') {
+    // ✅ La corrección SIEMPRE se hace en sitio: se editan los 2 movimientos originales (y la copia
+    // que tengan los cortes guardados). Nunca se crean ingresos/egresos extra. Si una corrección
+    // vieja dejó la cadena reversión + reaplicación, se consolida en los originales.
+    if (typeof _resolverCuentaMovimiento !== 'function') {
         return alert("❌ No se pudo corregir: funciones de cuenta no disponibles.");
     }
+    const mensajeBase = `CONFIRMAR CORRECCIÓN\n\nANTES: ${dinero(egresoAnterior.monto)} de ${egresoAnterior.etiquetaCuenta} → ${ingresoAnterior.etiquetaCuenta}\nDESPUÉS: ${dinero(nuevoMonto)} de ${nombreOrigenFull} → ${nombreDestinoFull}`;
+    const mensajeExtra = `\n\nLa corrección se hace DIRECTO sobre los movimientos originales y sobre los cortes de caja guardados que los incluyan — sin movimientos adicionales.` +
+        (cadena.length ? `\nSe limpiarán ${cadena.length} movimiento(s) que dejó una corrección anterior.` : '');
+    if (!confirm(mensajeBase + mensajeExtra + '\n\n¿Continuar?')) return;
 
     const fechaBase = new Date(fechaRaw + 'T12:00:00');
     const fechaIso = window.localISO ? window.localISO(fechaBase) : fechaBase.toISOString();
 
-    if (!debeUsarReversion) {
-        // ───────────────────────────────────────────────────────────
-        // CAMINO SEGURO: edición en sitio, solo los 2 movimientos de
-        // siempre. Nada de reversión fantasma con la fecha de hoy.
-        // ───────────────────────────────────────────────────────────
-        if (typeof _resolverCuentaMovimiento !== 'function') {
-            return alert("❌ No se pudo corregir: funciones de cuenta no disponibles.");
-        }
-
-        // Ajuste neto por cuenta (una misma cuenta puede recibir más de
-        // un ajuste si origen o destino no cambiaron).
-        // 🛡️ Se agrupa por la cuenta REAL (tipo + id de registro), no por el texto con que se
-        // nombró: 'bnk_x' y 'X' son la misma cuenta y sus ajustes deben sumarse en uno solo.
-        const deltas = {};
-        const refPorClave = {};
-        const claveDe = {};
-        const acumular = (cid, delta) => {
-            const rr = _resolverCuentaMovimiento(cid);
-            const k = rr.ok ? `${rr.tipo}|${rr.idRegistro || rr.cuentaRealId}` : `?|${cid}`;
-            claveDe[cid] = k;
-            if (!refPorClave[k]) refPorClave[k] = cid;
-            deltas[k] = (deltas[k] || 0) + delta;
-        };
-        acumular(egresoAnterior.cuenta, +Number(egresoAnterior.monto));   // deshace el egreso viejo
-        acumular(ingresoAnterior.cuenta, -Number(ingresoAnterior.monto)); // deshace el ingreso viejo
-        acumular(nuevoOrigen, -nuevoMonto);                                // aplica el egreso nuevo
-        acumular(nuevoDestino, +nuevoMonto);                               // aplica el ingreso nuevo
-
-        // Validar que TODAS las cuentas involucradas existan antes de
-        // tocar cualquier saldo o movimiento.
-        const resueltas = {};
-        for (const k of Object.keys(deltas)) {
-            const cid = refPorClave[k];
-            const r = _resolverCuentaMovimiento(cid);
-            if (!r.ok) return alert(`❌ No se pudo corregir: la cuenta "${cid}" no existe. Nada se guardó.`);
-            resueltas[k] = r;
-        }
-
-        // Aplicar los deltas de saldo. Se vuelve a resolver (relee storage) en cada cuenta: así
-        // dos cuentas de la misma colección (p. ej. dos bancos) no se pisan el saldo una a otra
-        // escribiendo una copia vieja de la lista.
-        Object.keys(deltas).forEach(k => {
-            if (Math.abs(deltas[k]) < 0.005) return; // nada que ajustar en esta cuenta
-            const r = _resolverCuentaMovimiento(refPorClave[k]);
-            if (!r.ok) return;
-            r.cuentas[r.idx].saldo = (Number(r.cuentas[r.idx].saldo) || 0) + deltas[k];
-            StorageService.set(r.tipo === 'efectivo' ? 'cuentasEfectivo' : 'cuentas-bancarias', r.cuentas);
-        });
-
-        // Editar los 2 movimientos originales en sitio -- no se crea nada nuevo.
-        const movsDirectos = StorageService.get('movimientosCaja', []);
-        const rOrigen = resueltas[claveDe[nuevoOrigen]];
-        const rDestino = resueltas[claveDe[nuevoDestino]];
-        movsDirectos.forEach(m => {
-            if (m.id === egresoAnterior.id) {
-                m.monto = nuevoMonto;
-                m.cuenta = rOrigen.cuentaMovimiento || rOrigen.cuentaRealId;
-                m.etiquetaCuenta = nombreOrigenFull;
-                m.medioPago = rOrigen.medioPago;
-                m.fecha = fechaIso;
-                m.concepto = `Transferencia a: ${nombreDestinoFull} (${motivo}) [corregida]`;
-                m.cuentaOrigen = nuevoOrigen;
-                m.cuentaDestino = nuevoDestino;
-                m.cuentaOrigenNombre = nombreOrigenFull;
-                m.cuentaDestinoNombre = nombreDestinoFull;
-                m.tipoMovimiento = 'transferencia_interna';
-            } else if (m.id === ingresoAnterior.id) {
-                m.monto = nuevoMonto;
-                m.cuenta = rDestino.cuentaMovimiento || rDestino.cuentaRealId;
-                m.etiquetaCuenta = nombreDestinoFull;
-                m.medioPago = rDestino.medioPago;
-                m.fecha = fechaIso;
-                m.concepto = `Transferencia de: ${nombreOrigenFull} (${motivo}) [corregida]`;
-                m.cuentaOrigen = nuevoOrigen;
-                m.cuentaDestino = nuevoDestino;
-                m.cuentaOrigenNombre = nombreOrigenFull;
-                m.cuentaDestinoNombre = nombreDestinoFull;
-                m.tipoMovimiento = 'transferencia_interna';
-            }
-        });
-        StorageService.set('movimientosCaja', movsDirectos);
-
-        if (window.AuditService?.log) {
-            window.AuditService.log({
-                accion: 'TRANSFERENCIA_CORREGIDA_EN_SITIO',
-                modulo: 'Bancos',
-                entidad: 'transferencia',
-                entidadId: idOperacion,
-                detalle: `Transferencia corregida en sitio (sin corte de caja de por medio): ${dinero(egresoAnterior.monto)} (${egresoAnterior.etiquetaCuenta} → ${ingresoAnterior.etiquetaCuenta}) → ${dinero(nuevoMonto)} (${nombreOrigenFull} → ${nombreDestinoFull})`,
-                monto: nuevoMonto,
-                severidad: 'riesgo',
-                datos: {
-                    anterior: { monto: egresoAnterior.monto, origen: egresoAnterior.etiquetaCuenta, destino: ingresoAnterior.etiquetaCuenta, fecha: egresoAnterior.fecha },
-                    nuevo: { monto: nuevoMonto, origen: nombreOrigenFull, destino: nombreDestinoFull, fecha: fechaIso },
-                    metodo: 'edicion_directa'
-                }
-            });
-        }
-
-        document.querySelector('[data-modal="editar-transferencia"]')?.remove();
-        alert('✅ Transferencia corregida (sin movimientos adicionales).');
-        if (typeof window.renderCuentasBancarias === 'function') window.renderCuentasBancarias();
-        if (typeof window.renderConciliacion === 'function') window.renderConciliacion();
-        return;
-    }
-
-    // ───────────────────────────────────────────────────────────────
-    // CAMINO SEGURO CON CORTE CERRADO DE POR MEDIO: reversión + reaplicación
-    // (comportamiento de siempre, 4 movimientos, para no descuadrar cortes).
-    // ───────────────────────────────────────────────────────────────
-    const idBase = `${idOperacion}-CORR-${Date.now()}`;
-
-    // 1) Revertir la transferencia original: regresar el monto viejo al
-    // origen viejo, y sacar el monto viejo del destino viejo.
-    const rev1 = window._ingresarCuenta({
-        monto: egresoAnterior.monto, cuentaId: egresoAnterior.cuenta, etiqueta: egresoAnterior.etiquetaCuenta,
-        concepto: `Corrección de transferencia — reversión de origen`,
-        referencia: idOperacion, idOperacion: `${idBase}-REV-ORIGEN`
-    }) !== false;
-    if (!rev1) return alert(`❌ No se pudo revertir el egreso original en "${egresoAnterior.etiquetaCuenta}" (¿ya no existe esa cuenta?). Nada se guardó.`);
-
-    const rev2 = window._egresarCuenta({
-        monto: ingresoAnterior.monto, cuentaId: ingresoAnterior.cuenta, etiqueta: ingresoAnterior.etiquetaCuenta,
-        concepto: `Corrección de transferencia — reversión de destino`,
-        referencia: idOperacion, idOperacion: `${idBase}-REV-DESTINO`
-    }) !== false;
-    if (!rev2) {
-        // Deshacer la reversión de origen para no dejar dinero de más ahí.
-        window._egresarCuenta({
-            monto: egresoAnterior.monto, cuentaId: egresoAnterior.cuenta, etiqueta: egresoAnterior.etiquetaCuenta,
-            concepto: `Corrección de transferencia — no se pudo completar, revertida`,
-            referencia: idOperacion, idOperacion: `${idBase}-REV-ORIGEN-DESHECHA`
-        });
-        return alert(`❌ No se pudo revertir el ingreso original en "${ingresoAnterior.etiquetaCuenta}" (¿ya no existe esa cuenta?). Se deshizo todo, nada quedó a medias.`);
-    }
-
-    // 2) Aplicar la transferencia con los datos corregidos.
-    const ap1 = window._egresarCuenta({
-        monto: nuevoMonto, cuentaId: nuevoOrigen, etiqueta: nombreOrigenFull,
-        concepto: `Transferencia a: ${nombreDestinoFull} (${motivo}) [corregida]`,
-        referencia: idOperacion, fecha: fechaIso, idOperacion: `${idBase}-APL`
-    }) !== false;
-    if (!ap1) {
-        alert(`⚠️ Se revirtió la transferencia original, pero NO se pudo aplicar la corregida (¿"${nombreOrigenFull}" ya no existe?). El dinero quedó en las cuentas originales sin transferir — revisa manualmente y vuelve a intentar.`);
-        return;
-    }
-    const ap2 = window._ingresarCuenta({
-        monto: nuevoMonto, cuentaId: nuevoDestino, etiqueta: nombreDestinoFull,
-        concepto: `Transferencia de: ${nombreOrigenFull} (${motivo}) [corregida]`,
-        referencia: idOperacion, fecha: fechaIso, idOperacion: `${idBase}-APL`
-    }) !== false;
-    if (!ap2) {
-        window._ingresarCuenta({
-            monto: nuevoMonto, cuentaId: nuevoOrigen, etiqueta: nombreOrigenFull,
-            concepto: `Reversión — no se pudo completar la corrección (destino "${nombreDestinoFull}" no válido)`,
-            referencia: idOperacion, idOperacion: `${idBase}-APL-REV`
-        });
-        alert(`⚠️ No se pudo ingresar a "${nombreDestinoFull}". Se regresó el dinero a "${nombreOrigenFull}" — nada quedó a medias, pero la corrección no se aplicó. Intenta con otra cuenta destino.`);
-        return;
-    }
-
-    // Enriquecer los movimientos nuevos con los metadatos que usa el resto
-    // del sistema para reconocerlos como transferencia interna.
-    const movimientosActualizados = StorageService.get("movimientosCaja", []);
-    movimientosActualizados.forEach(m => {
-        if (m.idOperacion === `${idBase}-APL`) {
-            m.cuentaOrigen = nuevoOrigen;
-            m.cuentaDestino = nuevoDestino;
-            m.cuentaOrigenNombre = nombreOrigenFull;
-            m.cuentaDestinoNombre = nombreDestinoFull;
-            m.tipoMovimiento = "transferencia_interna";
-        }
+    // Ajuste neto por cuenta: (lo que hoy suman originales + cadena) contra (lo que debe quedar).
+    // 🛡️ Se agrupa por la cuenta REAL (tipo + id de registro), no por el texto con que se nombró.
+    const deltas = {};
+    const refPorClave = {};
+    const claveDe = {};
+    const acumular = (cid, delta) => {
+        const rr = _resolverCuentaMovimiento(cid);
+        const k = rr.ok ? `${rr.tipo}|${rr.idRegistro || rr.cuentaRealId}` : `?|${cid}`;
+        claveDe[cid] = k;
+        if (!refPorClave[k]) refPorClave[k] = cid;
+        deltas[k] = (deltas[k] || 0) + delta;
+    };
+    [egresoAnterior, ingresoAnterior, ...cadena].forEach(m => {
+        const efecto = String(m.tipo || '').toLowerCase() === 'ingreso' ? Number(m.monto) : -Number(m.monto);
+        acumular(m.cuenta, -efecto); // deshace lo que ese movimiento hizo al saldo
     });
-    StorageService.set("movimientosCaja", movimientosActualizados);
+    acumular(nuevoOrigen, -nuevoMonto);  // aplica el egreso nuevo
+    acumular(nuevoDestino, +nuevoMonto); // aplica el ingreso nuevo
+
+    // Validar que TODAS las cuentas involucradas existan antes de tocar cualquier saldo o movimiento.
+    const resueltas = {};
+    for (const k of Object.keys(deltas)) {
+        const cid = refPorClave[k];
+        const r = _resolverCuentaMovimiento(cid);
+        if (!r.ok) return alert(`❌ No se pudo corregir: la cuenta "${cid}" no existe. Nada se guardó.`);
+        resueltas[k] = r;
+    }
+
+    // Aplicar los deltas de saldo (se vuelve a resolver en cada cuenta para no pisar saldos entre cuentas de la misma colección).
+    Object.keys(deltas).forEach(k => {
+        if (Math.abs(deltas[k]) < 0.005) return; // nada que ajustar en esta cuenta
+        const r = _resolverCuentaMovimiento(refPorClave[k]);
+        if (!r.ok) return;
+        r.cuentas[r.idx].saldo = (Number(r.cuentas[r.idx].saldo) || 0) + deltas[k];
+        StorageService.set(r.tipo === 'efectivo' ? 'cuentasEfectivo' : 'cuentas-bancarias', r.cuentas);
+    });
+
+    // Editar los 2 movimientos originales en sitio y quitar la cadena vieja (si la había).
+    const rOrigen = resueltas[claveDe[nuevoOrigen]];
+    const rDestino = resueltas[claveDe[nuevoDestino]];
+    const idsRetirados = cadena.map(m => m.id);
+    const retiradosSet = new Set(idsRetirados.map(String));
+    const movsDirectos = StorageService.get('movimientosCaja', []).filter(m => !retiradosSet.has(String(m.id)));
+    const cambiosEgreso = {
+        monto: nuevoMonto,
+        cuenta: rOrigen.cuentaMovimiento || rOrigen.cuentaRealId,
+        etiquetaCuenta: nombreOrigenFull,
+        medioPago: rOrigen.medioPago,
+        fecha: fechaIso,
+        concepto: `Transferencia a: ${nombreDestinoFull} (${motivo}) [corregida]`
+    };
+    const cambiosIngreso = {
+        monto: nuevoMonto,
+        cuenta: rDestino.cuentaMovimiento || rDestino.cuentaRealId,
+        etiquetaCuenta: nombreDestinoFull,
+        medioPago: rDestino.medioPago,
+        fecha: fechaIso,
+        concepto: `Transferencia de: ${nombreOrigenFull} (${motivo}) [corregida]`
+    };
+    const metaTransf = {
+        cuentaOrigen: nuevoOrigen, cuentaDestino: nuevoDestino,
+        cuentaOrigenNombre: nombreOrigenFull, cuentaDestinoNombre: nombreDestinoFull,
+        tipoMovimiento: 'transferencia_interna'
+    };
+    movsDirectos.forEach(m => {
+        if (m.id === egresoAnterior.id) Object.assign(m, cambiosEgreso, metaTransf);
+        else if (m.id === ingresoAnterior.id) Object.assign(m, cambiosIngreso, metaTransf);
+    });
+    StorageService.set('movimientosCaja', movsDirectos);
+    // Borrado directo en Firestore de los movimientos consolidados (no depender del caché de diferencias).
+    if (idsRetirados.length && window._firebaseActivo && window._db) {
+        const col = window._db.collection('posData').doc('movimientosCaja').collection('registros');
+        idsRetirados.forEach(rid => col.doc(String(rid).replace(/\//g, '-').slice(0, 400)).delete().catch(e => console.warn('No se pudo borrar movimiento consolidado:', rid, e)));
+    }
+
+    // Cortes de caja guardados que ya incluían estas patas: se corrige su copia y se recalculan.
+    let cortesAfectados = [];
+    if (typeof window.corteCajaSincronizarMovimiento === 'function') {
+        const campos = (c) => ({ monto: c.monto, concepto: c.concepto, fecha: c.fecha, cuenta: c.cuenta, medioPago: c.medioPago });
+        try {
+            const r1 = window.corteCajaSincronizarMovimiento({ id: egresoAnterior.id, cambios: campos(cambiosEgreso), retirarIds: idsRetirados }) || [];
+            const r2 = window.corteCajaSincronizarMovimiento({ id: ingresoAnterior.id, cambios: campos(cambiosIngreso), retirarIds: [] }) || [];
+            const vistos = new Set();
+            cortesAfectados = [...r1, ...r2].filter(c => !vistos.has(c.folio) && vistos.add(c.folio));
+        } catch (e) { console.warn('No se pudo sincronizar la transferencia en los cortes guardados:', e); }
+    }
 
     if (window.AuditService?.log) {
         window.AuditService.log({
-            accion: 'TRANSFERENCIA_CORREGIDA',
+            accion: 'TRANSFERENCIA_CORREGIDA_EN_SITIO',
             modulo: 'Bancos',
             entidad: 'transferencia',
             entidadId: idOperacion,
-            detalle: `Transferencia corregida: ${dinero(egresoAnterior.monto)} (${egresoAnterior.etiquetaCuenta} → ${ingresoAnterior.etiquetaCuenta}) → ${dinero(nuevoMonto)} (${nombreOrigenFull} → ${nombreDestinoFull})`,
+            detalle: `Transferencia corregida en sitio: ${dinero(egresoAnterior.monto)} (${egresoAnterior.etiquetaCuenta} → ${ingresoAnterior.etiquetaCuenta}) → ${dinero(nuevoMonto)} (${nombreOrigenFull} → ${nombreDestinoFull}).${idsRetirados.length ? ` Se consolidaron ${idsRetirados.length} movimiento(s) de una corrección anterior.` : ''}${cortesAfectados.length ? ` Cortes actualizados: ${cortesAfectados.map(c => c.folio).join(', ')}.` : ''}`,
             monto: nuevoMonto,
             severidad: 'riesgo',
             datos: {
                 anterior: { monto: egresoAnterior.monto, origen: egresoAnterior.etiquetaCuenta, destino: ingresoAnterior.etiquetaCuenta, fecha: egresoAnterior.fecha },
-                nuevo: { monto: nuevoMonto, origen: nombreOrigenFull, destino: nombreDestinoFull, fecha: fechaIso }
+                nuevo: { monto: nuevoMonto, origen: nombreOrigenFull, destino: nombreDestinoFull, fecha: fechaIso },
+                metodo: 'edicion_directa', consolidados: idsRetirados.length, cortesAfectados
             }
         });
     }
 
     document.querySelector('[data-modal="editar-transferencia"]')?.remove();
-    alert('✅ Transferencia corregida.');
+    let msjFinal = '✅ Transferencia corregida (sin movimientos adicionales).';
+    if (idsRetirados.length) msjFinal += `\n\nSe limpiaron ${idsRetirados.length} movimiento(s) de reversión/reaplicación que había dejado una corrección anterior.`;
+    if (cortesAfectados.length) msjFinal += `\n\nCortes de caja actualizados: ${cortesAfectados.map(c => `${c.folio} (saldo ${dinero(c.antes.saldoFinalSistema)} → ${dinero(c.despues.saldoFinalSistema)})`).join(', ')}.`;
+    alert(msjFinal);
     if (typeof window.renderCuentasBancarias === 'function') window.renderCuentasBancarias();
     if (typeof window.renderConciliacion === 'function') window.renderConciliacion();
 };

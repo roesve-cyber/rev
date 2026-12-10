@@ -356,193 +356,117 @@ function guardarEdicionGasto(id) {
         `ANTES:\n${gastoAnterior.categoria} — ${gastoAnterior.descripcion}\n${formatoDinero(gastoAnterior.monto)} de ${gastoAnterior.etiquetaCuenta || gastoAnterior.cuentaDebito}\n\n` +
         `DESPUÉS:\n${categoria} — ${descripcion}\n${formatoDinero(monto)} de ${etiqueta}`;
 
-    // 🔎 Opción C (mismo patrón que la corrección de transferencias en
-    // bancos.js, aquí con una sola cuenta en vez de dos): si no hay ningún
-    // corte de caja cerrado de por medio, se edita el movimiento original
-    // en sitio (1 movimiento). Si lo hay -- o si este gasto es viejo y no
-    // tiene guardado el id de su movimiento de caja -- se usa el camino
-    // seguro de reversión + reaplicación (2 movimientos, como hasta ahora).
-    const fechaOriginalSolo = gastoAnterior.fecha || '';
-    const fechaLimiteSolo = (fechaOriginalSolo && fechaOriginalSolo < fecha) ? fechaOriginalSolo : fecha;
-    const cuentasAfectadas = [...new Set([gastoAnterior.cuentaDebito, cuentaId])];
-    let corteBloqueante = (gastoAnterior.movimientoCajaId && fechaOriginalSolo)
-        ? null
-        : { folio: '(gasto sin referencia de movimiento o sin fecha confiable)', fechaFin: '—' };
-    if (!corteBloqueante && typeof _bancosHayCorteCerradoDesde === 'function') {
-        for (const cid of cuentasAfectadas) {
-            const c = _bancosHayCorteCerradoDesde(cid, fechaLimiteSolo);
-            if (c) { corteBloqueante = c; break; }
-        }
-    }
-    const debeUsarReversion = !!corteBloqueante;
-
-    const msjConf = debeUsarReversion
-        ? msjConfBase + `\n\n⚠️ Ya existe un corte de caja cerrado (folio ${corteBloqueante.folio || '-'}, hasta ${corteBloqueante.fechaFin}) que cubre una de las cuentas involucradas, o este gasto no tiene una referencia exacta de su movimiento. Para no descuadrar nada, la corrección se hará con 2 MOVIMIENTOS (reversión del monto anterior + reaplicación del nuevo).\n\n¿Continuar?`
-        : msjConfBase + `\n\nNo hay ningún corte de caja cerrado que se vea afectado, así que la corrección editará DIRECTAMENTE el movimiento original -- sin movimientos adicionales.\n\n¿Continuar?`;
+    // ✅ La corrección SIEMPRE se hace en sitio: se edita el movimiento original de caja
+    // (y la copia que tengan los cortes guardados). Nunca se crean ingresos/egresos extra.
+    // Si una corrección vieja ya había dejado la cadena reversión + reaplicación
+    // (idOperacion GASTO-<id>-CORR-...), se consolida en el movimiento original.
+    const msjConf = msjConfBase + `\n\nLa corrección se hace DIRECTO sobre el movimiento original y sobre los cortes de caja guardados que lo incluyan -- sin crear ingresos ni egresos adicionales.\n\n¿Continuar?`;
     if (!confirm(msjConf)) return;
 
-    if (typeof window._ingresarCuenta !== 'function' || typeof window._egresarCuenta !== 'function') {
-        alert("No se pudo corregir el gasto: el módulo de caja no está disponible. Nada se guardó.");
+    if (typeof _resolverCuentaMovimiento !== 'function') {
+        alert("No se pudo corregir el gasto: funciones de cuenta no disponibles. Nada se guardó.");
         return;
     }
 
-    let movimientoCajaIdFinal = gastoAnterior.movimientoCajaId || null;
-
-    if (!debeUsarReversion) {
-        // ───────────────────────────────────────────────────────────
-        // CAMINO SEGURO: edición en sitio, 1 solo movimiento tocado,
-        // nada de reversión fantasma fechada hoy.
-        // ───────────────────────────────────────────────────────────
-        if (typeof _resolverCuentaMovimiento !== 'function') {
-            alert("No se pudo corregir el gasto: funciones de cuenta no disponibles. Nada se guardó.");
-            return;
-        }
-
-        const deltas = {};
-        const acumular = (cid, delta) => { deltas[cid] = (deltas[cid] || 0) + delta; };
-        acumular(gastoAnterior.cuentaDebito, +Number(gastoAnterior.monto)); // deshace el egreso viejo
-        acumular(cuentaId, -monto);                                         // aplica el egreso nuevo
-
-        const resueltas = {};
-        for (const cid of Object.keys(deltas)) {
-            const r = _resolverCuentaMovimiento(cid);
-            if (!r.ok) { alert(`❌ No se pudo corregir: la cuenta "${cid}" no existe. Nada se guardó.`); return; }
-            resueltas[cid] = r;
-        }
-
-        const movsCheck = StorageService.get('movimientosCaja', []);
-        if (!movsCheck.some(m => m.id === gastoAnterior.movimientoCajaId)) {
-            alert('❌ No se encontró el movimiento de caja original de este gasto. La corrección se canceló, nada se movió.');
-            return;
-        }
-
-        Object.keys(deltas).forEach(cid => {
-            const r = resueltas[cid];
-            if (Math.abs(deltas[cid]) < 0.005) return; // nada que ajustar en esta cuenta
-            r.cuentas[r.idx].saldo = (Number(r.cuentas[r.idx].saldo) || 0) + deltas[cid];
-            const tabla = r.tipo === 'efectivo' ? 'cuentasEfectivo' : 'cuentas-bancarias';
-            if (typeof StorageService.actualizarAtomo === 'function') {
-                StorageService.actualizarAtomo(tabla, r.idRegistro || r.cuentaRealId, { saldo: r.cuentas[r.idx].saldo });
-            } else {
-                StorageService.set(tabla, r.cuentas);
-            }
-        });
-
-        const rDestino = resueltas[cuentaId];
-        const fechaIsoMov = window.localISO ? window.localISO(new Date(fecha + 'T12:00:00')) : new Date(fecha + 'T12:00:00').toISOString();
-        const cambiosMov = {
-            monto: monto,
-            cuenta: rDestino.cuentaMovimiento || rDestino.cuentaRealId,
-            etiquetaCuenta: etiqueta,
-            medioPago: rDestino.medioPago,
-            fecha: fechaIsoMov,
-            concepto: `Gasto: ${categoria} — ${descripcion} [corregido]`
-        };
-        // 🩹 CORRECCIÓN: movimientosCaja es tabla de "registro individual"
-        // (posData/movimientosCaja/registros/{id}), NO un documento único.
-        // actualizarAtomo() siempre apunta a posData/{key} como documento
-        // único -- para esta tabla en particular escribe en el lugar
-        // equivocado y el cambio nunca llega a donde el resto del sistema
-        // lo busca. set() sí revisa esto y lo enruta bien, así que aquí se
-        // usa set() a propósito, NO actualizarAtomo.
-        const movs = StorageService.get('movimientosCaja', []);
-        const movOriginal = movs.find(m => m.id === gastoAnterior.movimientoCajaId);
-        if (movOriginal) Object.assign(movOriginal, cambiosMov);
-        StorageService.set('movimientosCaja', movs);
-        // movimientoCajaIdFinal no cambia: se editó el mismo registro en sitio.
-
-        const gastoCorregido = {
-            ...gastoAnterior,
-            categoria, descripcion, monto, fecha,
-            cuentaDebito: cuentaId, etiquetaCuenta: etiqueta,
-            recurrente, periodicidad: recurrente ? periodicidad : gastoAnterior.periodicidad,
-            movimientoCajaId: movimientoCajaIdFinal
-        };
-        gastoCorregido.historialCorrecciones = Array.isArray(gastoAnterior.historialCorrecciones) ? [...gastoAnterior.historialCorrecciones] : [];
-        gastoCorregido.historialCorrecciones.push({
-            fechaCorreccionIso: window.localISO ? window.localISO(new Date()) : new Date().toISOString(),
-            metodo: 'edicion_directa',
-            anterior: {
-                categoria: gastoAnterior.categoria, descripcion: gastoAnterior.descripcion, monto: gastoAnterior.monto,
-                fecha: gastoAnterior.fecha, cuentaDebito: gastoAnterior.cuentaDebito, etiquetaCuenta: gastoAnterior.etiquetaCuenta
-            }
-        });
-        gastos[idx] = gastoCorregido;
-        StorageService.set('gastosOperativos', gastos);
-
-        if (window.AuditService?.log) {
-            window.AuditService.log({
-                accion: 'GASTO_CORREGIDO_EN_SITIO',
-                modulo: 'Gastos',
-                entidad: 'gasto',
-                entidadId: String(id),
-                detalle: `Gasto corregido en sitio (sin corte de caja de por medio): "${gastoAnterior.categoria} — ${gastoAnterior.descripcion}" (${formatoDinero(gastoAnterior.monto)} de ${gastoAnterior.etiquetaCuenta || gastoAnterior.cuentaDebito}) → "${categoria} — ${descripcion}" (${formatoDinero(monto)} de ${etiqueta})`,
-                monto: monto,
-                severidad: 'riesgo',
-                datos: { anterior: gastoAnterior, nuevo: gastoCorregido, metodo: 'edicion_directa' }
-            });
-        }
-
-        document.querySelector('[data-modal="editar-gasto"]')?.remove();
-        alert(`✅ Gasto corregido (sin movimientos adicionales).\n\nAhora: ${formatoDinero(monto)} de ${etiqueta}.`);
-        renderGestionGastos();
-        if (typeof window.renderCuentasBancarias === 'function') window.renderCuentasBancarias();
-        if (typeof window.renderConciliacion === 'function') window.renderConciliacion();
+    const refGasto = `GASTO-${id}`;
+    const marcaCadena = `GASTO-${id}-CORR-`;
+    const movsTodos = StorageService.get('movimientosCaja', []);
+    const movsGasto = movsTodos.filter(m => String(m.referencia || '') === refGasto);
+    const esDeCadena = (m) => String(m.idOperacion || '').includes(marcaCadena);
+    // Movimiento base: el original (egreso que NO es de una corrección). Si no se distingue, el que apunta el gasto.
+    let base = movsGasto
+        .filter(m => String(m.tipo || '').toLowerCase() === 'egreso' && !esDeCadena(m))
+        .sort((x, y) => Number(x.id) - Number(y.id))[0]
+        || movsGasto.find(m => m.id === gastoAnterior.movimientoCajaId);
+    if (!base) {
+        alert('❌ No se encontró el movimiento de caja de este gasto. La corrección se canceló, nada se movió.');
         return;
     }
+    const cadena = movsGasto.filter(m => m.id !== base.id && esDeCadena(m));
 
-    // ───────────────────────────────────────────────────────────────
-    // CAMINO SEGURO CON CORTE CERRADO DE POR MEDIO (o gasto sin
-    // referencia confiable): reversión + reaplicación, como siempre.
-    // ───────────────────────────────────────────────────────────────
-    // 1) Revertir el egreso original a la cuenta donde salió.
-    const idOpBase = `GASTO-${id}-CORR-${Date.now()}`;
-    const reversaOk = window._ingresarCuenta({
-        monto: gastoAnterior.monto,
-        cuentaId: gastoAnterior.cuentaDebito,
-        etiqueta: gastoAnterior.etiquetaCuenta || gastoAnterior.cuentaDebito,
-        concepto: `Corrección de gasto — reversión: ${gastoAnterior.categoria} — ${gastoAnterior.descripcion}`,
-        referencia: `GASTO-${id}`,
-        idOperacion: `${idOpBase}-REV`
+    // Efecto en saldos: lo que hoy suman base+cadena vs lo que debe quedar (un solo egreso con el monto nuevo).
+    const resueltas = {};
+    const resolver = (cid) => {
+        let r = _resolverCuentaMovimiento(cid);
+        if (!r.ok && gastoAnterior.cuentaDebito) r = _resolverCuentaMovimiento(gastoAnterior.cuentaDebito);
+        return r;
+    };
+    const deltas = {};
+    const acumular = (m, delta) => {
+        const r = resolver(m.cuenta || gastoAnterior.cuentaDebito);
+        if (!r.ok) return false;
+        resueltas[r.cuentaRealId] = r;
+        deltas[r.cuentaRealId] = (deltas[r.cuentaRealId] || 0) + delta;
+        return true;
+    };
+    for (const m of [base, ...cadena]) {
+        const efectoActual = String(m.tipo || '').toLowerCase() === 'ingreso' ? Number(m.monto) : -Number(m.monto);
+        if (!acumular(m, -efectoActual)) { alert('❌ No se pudo corregir: una de las cuentas del gasto ya no existe. Nada se guardó.'); return; }
+    }
+    const rDestino = _resolverCuentaMovimiento(cuentaId);
+    if (!rDestino.ok) { alert(`❌ No se pudo corregir: la cuenta "${cuentaId}" no existe. Nada se guardó.`); return; }
+    resueltas[rDestino.cuentaRealId] = rDestino;
+    deltas[rDestino.cuentaRealId] = (deltas[rDestino.cuentaRealId] || 0) - monto;
+
+    Object.keys(deltas).forEach(k => {
+        if (Math.abs(deltas[k]) < 0.005) return; // nada que ajustar en esta cuenta
+        const r = resueltas[k];
+        r.cuentas[r.idx].saldo = (Number(r.cuentas[r.idx].saldo) || 0) + deltas[k];
+        const tabla = r.tipo === 'efectivo' ? 'cuentasEfectivo' : 'cuentas-bancarias';
+        if (typeof StorageService.actualizarAtomo === 'function') {
+            StorageService.actualizarAtomo(tabla, r.idRegistro || r.cuentaRealId, { saldo: r.cuentas[r.idx].saldo });
+        } else {
+            StorageService.set(tabla, r.cuentas);
+        }
     });
-    if (!reversaOk) {
-        alert(`No se pudo regresar el dinero a "${gastoAnterior.etiquetaCuenta || gastoAnterior.cuentaDebito}" (¿ya no existe esa cuenta?). La corrección se canceló, nada se movió.`);
-        return;
-    }
 
-    // 2) Aplicar el egreso con los datos corregidos.
-    const egresoOk = window._egresarCuenta({
+    const fechaIsoMov = window.localISO ? window.localISO(new Date(fecha + 'T12:00:00')) : new Date(fecha + 'T12:00:00').toISOString();
+    const cambiosMov = {
         monto: monto,
-        cuentaId: cuentaId,
-        etiqueta: etiqueta,
-        concepto: `Gasto (corregido): ${categoria} — ${descripcion}`,
-        referencia: `GASTO-${id}`,
-        idOperacion: `${idOpBase}-APL`
-    });
-    if (!egresoOk) {
-        alert(`⚠️ Se regresó el dinero de la corrección anterior, pero NO se pudo sacar de "${etiqueta}" (¿ya no existe esa cuenta?).\n\nEl gasto quedó SIN egreso registrado en caja — revisa manualmente y vuelve a intentar la corrección con una cuenta válida.`);
-        // No seguimos: el registro del gasto se deja como estaba para no perder
-        // el rastro de que el dinero YA fue devuelto pero no vuelto a sacar.
-        return;
+        cuenta: rDestino.cuentaMovimiento || rDestino.cuentaRealId,
+        etiquetaCuenta: etiqueta,
+        medioPago: rDestino.medioPago,
+        fecha: fechaIsoMov,
+        concepto: `Gasto: ${categoria} — ${descripcion} [corregido]`
+    };
+    // movimientosCaja es tabla de "registro individual": se guarda con set() (no actualizarAtomo).
+    const idsRetirados = cadena.map(m => m.id);
+    const retiradosSet = new Set(idsRetirados.map(String));
+    const movsNuevos = movsTodos
+        .filter(m => !retiradosSet.has(String(m.id)))
+        .map(m => m.id === base.id ? Object.assign({}, m, cambiosMov) : m);
+    StorageService.set('movimientosCaja', movsNuevos);
+    // Borrado directo en Firestore de los movimientos consolidados (no depender del caché de diferencias).
+    if (idsRetirados.length && window._firebaseActivo && window._db) {
+        const col = window._db.collection('posData').doc('movimientosCaja').collection('registros');
+        idsRetirados.forEach(rid => col.doc(String(rid).replace(/\//g, '-').slice(0, 400)).delete().catch(e => console.warn('No se pudo borrar movimiento consolidado:', rid, e)));
     }
 
-    // Guardamos el id exacto del movimiento nuevo, para que la PRÓXIMA
-    // corrección (si la hay) pueda intentar el camino directo otra vez.
-    const movApl = StorageService.get('movimientosCaja', []).find(m => m.idOperacion === `${idOpBase}-APL`);
-    movimientoCajaIdFinal = movApl ? movApl.id : null;
+    // Cortes de caja guardados que ya incluían este movimiento: se corrige su copia y se recalculan.
+    let cortesAfectados = [];
+    if (typeof window.corteCajaSincronizarMovimiento === 'function') {
+        try {
+            cortesAfectados = window.corteCajaSincronizarMovimiento({
+                id: base.id,
+                cambios: { monto: cambiosMov.monto, concepto: cambiosMov.concepto, fecha: cambiosMov.fecha, cuenta: cambiosMov.cuenta, medioPago: cambiosMov.medioPago },
+                retirarIds: idsRetirados
+            }) || [];
+        } catch (e) { console.warn('No se pudo sincronizar el gasto en los cortes guardados:', e); }
+    }
 
-    // 3) Actualizar el registro del gasto, guardando historial de la corrección.
     const gastoCorregido = {
         ...gastoAnterior,
         categoria, descripcion, monto, fecha,
         cuentaDebito: cuentaId, etiquetaCuenta: etiqueta,
         recurrente, periodicidad: recurrente ? periodicidad : gastoAnterior.periodicidad,
-        movimientoCajaId: movimientoCajaIdFinal
+        movimientoCajaId: base.id
     };
     gastoCorregido.historialCorrecciones = Array.isArray(gastoAnterior.historialCorrecciones) ? [...gastoAnterior.historialCorrecciones] : [];
     gastoCorregido.historialCorrecciones.push({
         fechaCorreccionIso: window.localISO ? window.localISO(new Date()) : new Date().toISOString(),
-        metodo: 'reversion_reaplicacion',
+        metodo: 'edicion_directa',
+        consolidoMovimientos: idsRetirados.length,
+        cortesActualizados: cortesAfectados.map(c => c.folio),
         anterior: {
             categoria: gastoAnterior.categoria, descripcion: gastoAnterior.descripcion, monto: gastoAnterior.monto,
             fecha: gastoAnterior.fecha, cuentaDebito: gastoAnterior.cuentaDebito, etiquetaCuenta: gastoAnterior.etiquetaCuenta
@@ -551,22 +475,24 @@ function guardarEdicionGasto(id) {
     gastos[idx] = gastoCorregido;
     StorageService.set('gastosOperativos', gastos);
 
-    // 4) Auditoría: se registra como un acceso/evento nuevo, no se sobreescribe nada.
     if (window.AuditService?.log) {
         window.AuditService.log({
-            accion: 'GASTO_CORREGIDO',
+            accion: 'GASTO_CORREGIDO_EN_SITIO',
             modulo: 'Gastos',
             entidad: 'gasto',
             entidadId: String(id),
-            detalle: `Gasto corregido: "${gastoAnterior.categoria} — ${gastoAnterior.descripcion}" (${formatoDinero(gastoAnterior.monto)} de ${gastoAnterior.etiquetaCuenta || gastoAnterior.cuentaDebito}) → "${categoria} — ${descripcion}" (${formatoDinero(monto)} de ${etiqueta})`,
+            detalle: `Gasto corregido en sitio: "${gastoAnterior.categoria} — ${gastoAnterior.descripcion}" (${formatoDinero(gastoAnterior.monto)} de ${gastoAnterior.etiquetaCuenta || gastoAnterior.cuentaDebito}) → "${categoria} — ${descripcion}" (${formatoDinero(monto)} de ${etiqueta}).${idsRetirados.length ? ` Se consolidaron ${idsRetirados.length} movimiento(s) de una corrección anterior.` : ''}${cortesAfectados.length ? ` Cortes actualizados: ${cortesAfectados.map(c => c.folio).join(', ')}.` : ''}`,
             monto: monto,
             severidad: 'riesgo',
-            datos: { anterior: gastoAnterior, nuevo: gastoCorregido, metodo: 'reversion_reaplicacion' }
+            datos: { anterior: gastoAnterior, nuevo: gastoCorregido, metodo: 'edicion_directa', cortesAfectados }
         });
     }
 
     document.querySelector('[data-modal="editar-gasto"]')?.remove();
-    alert(`✅ Gasto corregido.\n\nSe regresó ${formatoDinero(gastoAnterior.monto)} a ${gastoAnterior.etiquetaCuenta || gastoAnterior.cuentaDebito} y se sacó ${formatoDinero(monto)} de ${etiqueta}.`);
+    let msjFinal = `✅ Gasto corregido (sin movimientos adicionales).\n\nAhora: ${formatoDinero(monto)} de ${etiqueta}.`;
+    if (idsRetirados.length) msjFinal += `\n\nSe limpiaron ${idsRetirados.length} movimiento(s) de reversión/reaplicación que había dejado una corrección anterior.`;
+    if (cortesAfectados.length) msjFinal += `\n\nCortes de caja actualizados: ${cortesAfectados.map(c => `${c.folio} (saldo ${formatoDinero(c.antes.saldoFinalSistema)} → ${formatoDinero(c.despues.saldoFinalSistema)})`).join(', ')}.`;
+    alert(msjFinal);
     renderGestionGastos();
     if (typeof window.renderCuentasBancarias === 'function') window.renderCuentasBancarias();
     if (typeof window.renderConciliacion === 'function') window.renderConciliacion();
