@@ -676,7 +676,10 @@ const StorageService = {
             apartados: () => typeof window.renderApartados === 'function' && window.renderApartados(),
             entregas: () => typeof window.renderEntregas === 'function' && window.renderEntregas(),
             'cuentas-bancarias': () => typeof window.renderCuentasBancarias === 'function' && window.renderCuentasBancarias(),
-            cuentasporpagar: () => typeof window.renderCuentasPorPagar === 'function' && window.renderCuentasPorPagar()
+            cuentasporpagar: () => typeof window.renderCuentasPorPagar === 'function' && window.renderCuentasPorPagar(),
+            // La Bóveda: sus botones usan la posición del registro en el arreglo; si otro dispositivo agrega,
+            // cancela o limpia registros, hay que redibujar para que las posiciones vuelvan a ser las correctas.
+            autorizaciones: () => typeof window.renderPanelAutorizaciones === 'function' && window.renderPanelAutorizaciones()
         };
         const fn = renderers[actual];
         if (!fn) return false;
@@ -1571,6 +1574,53 @@ const StorageService = {
         }
     },
     // -----------------------------------------------------------
+
+    // 🧹 Quita VARIOS registros de una tabla-arreglo-único (ventasPendientes, abonosPendientes) en UNA
+    // sola transacción. Mismo patrón que removeAtomo: lee el arreglo desde el SERVIDOR (nunca sube la copia
+    // local completa) y escribe de vuelta. Solo quita los ids indicados que ADEMÁS sigan cumpliendo
+    // sigueAplicando(registro) con el dato del servidor, así nunca se borra algo que otro dispositivo
+    // cambió mientras tanto (p. ej. un registro que volvió a Pendiente).
+    // Costo en Firebase: 1 lectura + 1 escritura del documento + 1 escritura del aviso; si no hay nada
+    // que quitar no escribe nada. Devuelve { ok, removidos:[registros quitados] }.
+    async removeVariosAtomo(key, ids, sigueAplicando) {
+        const idsSet = new Set((ids || []).map(String));
+        if (!idsSet.size || !window._firebaseActivo || !window._db) return { ok: false, removidos: [] };
+        const idDe = (i) => String((i && (i.idCuarentena || i.id)) || '');
+        const docRef = window._db.collection('posData').doc(key);
+        const tsAhora = Date.now();
+        let removidos = [];
+        try {
+            await window._db.runTransaction(async (transaction) => {
+                removidos = [];   // una transacción puede reintentarse: se recalcula desde cero
+                const doc = await transaction.get(docRef);
+                if (!doc.exists) return;
+                const data = Array.isArray(doc.data().data) ? doc.data().data : [];
+                const conservar = [];
+                data.forEach(item => {
+                    const quitar = item && idsSet.has(idDe(item)) && (typeof sigueAplicando !== 'function' || sigueAplicando(item));
+                    if (quitar) removidos.push(item); else conservar.push(item);
+                });
+                if (!removidos.length) return;
+                transaction.update(docRef, { data: conservar, _updatedAt: tsAhora });
+            });
+        } catch (e) {
+            console.warn(`⚠️ removeVariosAtomo fallo para ${key}:`, e);
+            this._notificarFalloSync(key, e);
+            return { ok: false, removidos: [] };
+        }
+        if (!removidos.length) return { ok: true, removidos: [] };
+
+        // Local: mismo resultado que en la nube
+        const quitados = new Set(removidos.map(idDe));
+        const local = (this.get(key, []) || []).filter(i => !quitados.has(idDe(i)));
+        await this._guardarLocalDirecto(key, local);
+        await this._outboxQuitar(key, i => quitados.has(String(i?.idCuarentena || i?.id)));
+        this._cache[`_ts_${key}`] = tsAhora;
+        await localforage.setItem(`_ts_${key}`, tsAhora).catch(() => {});
+        await this._marcarCambioRemoto(key, tsAhora);
+        console.log(`✅ removeVariosAtomo: ${key} → ${removidos.length} registro(s) resueltos eliminados`);
+        return { ok: true, removidos };
+    },
 
     // 🔒 Actualiza UN solo registro dentro de una tabla-arreglo-único en documento
     // gigante (ventasPendientes, abonosPendientes) de forma atómica, con el mismo
