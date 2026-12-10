@@ -843,6 +843,7 @@ function ejecutarLiquidacionComisiones(vendedorId, fechaDesde, fechaHasta) {
     alert(`✅ Liquidación completada para ${v.nombre}.\n\nComisiones no pagadas: ${dinero(liq.pendiente)}\nAnticipos aplicados: ${dinero(liq.anticipoAplicado)}\nNeto desembolsado: ${dinero(montoNeto)}`);
 
     renderGestionVendedores();
+    _miscomRefrescar();
 }
 
 // ===== ANTICIPOS DE COMISIÓN PARA VENDEDORES =====
@@ -2126,6 +2127,7 @@ function ejecutarLiquidacionBonoSaldada() {
     if (items.length !== snap.n || Math.abs(total - snap.total) > 0.005) {
         document.querySelector('[data-modal="liquidacion-bono-saldada"]')?.remove();
         renderBonoCuentaSaldada();
+        _miscomRefrescar();
         return alert('Los datos cambiaron desde que abriste el pago. Nada se aplicó: revisa los nuevos montos y vuelve a intentar.');
     }
 
@@ -2185,6 +2187,7 @@ function ejecutarLiquidacionBonoSaldada() {
     document.querySelector('[data-modal="liquidacion-bono-saldada"]')?.remove();
     alert(`✅ Bono pagado a ${v.nombre}.\n\nCuentas: ${items.length}\nBono calculado: ${dinero(total)}\nDesembolsado: ${dinero(montoNeto)}`);
     renderBonoCuentaSaldada();
+    _miscomRefrescar();
 }
 
 // 💬 Lo que se le dice al vendedor al capturar la venta (ventas.js, al mandarla a la
@@ -2249,3 +2252,248 @@ window._bonoGuardarPct = _bonoGuardarPct;
 window._bonoToggleSel = _bonoToggleSel;
 window._bonoSelTodasVendedor = _bonoSelTodasVendedor;
 window._bonoSetHistEstado = _bonoSetHistEstado;
+
+
+// ============================================================================
+// 💰 MIS COMISIONES — cuadro claro para el vendedor (y para el admin, por vendedor)
+//
+// Responde tres preguntas, SOLO con lo que aún se le debe:
+//   1) ¿Cuánto me deben hoy?  (comisión de ventas sin pagar − anticipos
+//      + bono de cuentas ya saldadas)
+//   2) ¿Qué vendí que todavía no me han pagado?  (una fila por venta)
+//   3) ¿Qué he cobrado de mis ventas a crédito y qué bono me toca por eso?
+//
+// No escribe nada: reutiliza las mismas lecturas que la liquidación del admin
+// (comisionesRegistradas, anticiposComisionVendedor, bonosCuentaSaldada), así
+// que lo que el vendedor ve es lo que el admin le va a pagar. NO muestra costo
+// ni utilidad (el vendedor no debe verlos).
+//
+// Corte: solo cuenta lo vendido desde MISCOM_FECHA_INICIO (fecha de la venta).
+// El saldo de anticipos NO se corta por fecha (es un saldo vivo, igual que en
+// la liquidación).
+// ============================================================================
+const MISCOM_FECHA_INICIO = '2026-11-04';
+
+function _miscomR2(n) { return Math.round((Number(n) || 0) * 100) / 100; }
+
+function _miscomNombreCliente(cuenta, respaldo) {
+    let n = '';
+    try { if (cuenta && typeof window._cxcNombreClienteVigente === 'function') n = window._cxcNombreClienteVigente(cuenta) || ''; } catch (e) { /* respaldo */ }
+    return n || (cuenta && (cuenta.nombre || cuenta.clienteNombre)) || respaldo || '-';
+}
+
+function _miscomCalcular(vendedorId) {
+    const idStr = String(vendedorId);
+    const inicio = MISCOM_FECHA_INICIO;
+    const desdeInicio = (iso) => !iso || iso >= inicio;   // sin fecha legible: no se esconde lo que se le debe
+    const ctx = _bonoCtx();
+    const cuentas = ctx.mapa;
+    const apartados = {};
+    (StorageService.get('apartados', []) || []).forEach(a => { if (a && a.folio != null) apartados[String(a.folio)] = a; });
+
+    // 1) Ventas con comisión sin pagar
+    const ventas = (StorageService.get('comisionesRegistradas', []) || [])
+        .filter(c => c && String(c.vendedorId) === idStr && c.estado === 'Pendiente' && desdeInicio(_bonoFechaDe(c.fecha)))
+        .map(c => {
+            const { cliente, productos } = _comisionClienteYProductos(c);
+            const folio = String(c.folio);
+            const cuenta = cuentas[folio];
+            let tipo = 'Contado';
+            if (c.tipo === 'recuperacion_cartera') tipo = 'Recuperación';
+            else if (cuenta) tipo = 'Crédito';
+            else if (apartados[folio]) tipo = 'Apartado';
+            return {
+                folio, fecha: _bonoFechaDe(c.fecha), tipo, productos,
+                cliente: cuenta ? _miscomNombreCliente(cuenta, cliente) : cliente,
+                venta: cuenta ? _bonoTotalVenta(cuenta) : (Number(c.totalVenta) || 0),
+                comision: Number(c.montoComision) || 0,
+                cancelada: !!(cuenta && _bonoCuentaCancelada(cuenta))
+            };
+        })
+        .filter(x => x.comision > 0)
+        .sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)));
+
+    // 2) Cobranza de ventas a crédito + bono (por pagar = cuenta ya saldada; al saldar = en camino)
+    const r = calcularBonosCuentaSaldada({ desde: '', hasta: '', vendedor: idStr });
+    const filaCredito = (folio, articulos, clienteResp, estado, bono, fechaSaldada, id) => {
+        const cuenta = cuentas[String(folio)];
+        if (!cuenta) return null;
+        const fechaVenta = _bonoFechaDe(cuenta.fechaVenta);
+        if (!desdeInicio(fechaVenta)) return null;
+        const cob = _bonoCobradoReal(cuenta, ctx.pag);
+        return {
+            id: id || `BONO-${folio}`, folio: String(folio), fecha: fechaVenta, articulos: (articulos && articulos.length ? articulos : cuenta.articulos) || [],
+            cliente: _miscomNombreCliente(cuenta, clienteResp),
+            total: _miscomR2(_bonoTotalVenta(cuenta)), cobrado: _miscomR2(cob.enganche + cob.plan),
+            estado, bono: _miscomR2(bono), fechaSaldada: fechaSaldada || ''
+        };
+    };
+    const porPagar = r.pendientes.map(x => filaCredito(x.folioCXC, x.articulos, x.clienteNombre, 'porPagar', x.monto, x.fechaSaldada, x.id)).filter(x => x && x.bono > 0);
+    const alSaldar = r.reservadas.map(x => filaCredito(x.folioCXC, x.articulos, x.clienteNombre, 'alSaldar', x.montoVivo, '')).filter(x => x && x.bono > 0);
+    const ordenar = (a, b) => String(b.fecha).localeCompare(String(a.fecha));
+    porPagar.sort(ordenar); alSaldar.sort(ordenar);
+
+    // 3) Totales (anticipo solo se netea contra comisión de venta, igual que la liquidación)
+    const comisionVentas = _miscomR2(ventas.reduce((s, x) => s + x.comision, 0));
+    const anticipoSaldo = _miscomR2((StorageService.get('anticiposComisionVendedor', []) || [])
+        .filter(a => String(a.vendedorId) === idStr).reduce((s, a) => s + _anticipoSaldoPendiente(a), 0));
+    const anticipoAplicado = Math.min(comisionVentas, anticipoSaldo);
+    const comisionNeta = _miscomR2(comisionVentas - anticipoAplicado);
+    const bonoPorPagar = _miscomR2(porPagar.reduce((s, x) => s + x.bono, 0));
+    const porGanar = _miscomR2(alSaldar.reduce((s, x) => s + x.bono, 0));
+    return {
+        inicio, ventas, porPagar, alSaldar,
+        comisionVentas, anticipoSaldo, anticipoAplicado, anticipoSobrante: _miscomR2(anticipoSaldo - anticipoAplicado),
+        comisionNeta, bonoPorPagar, porGanar, totalDebido: _miscomR2(comisionNeta + bonoPorPagar)
+    };
+}
+
+// ---- Pago desde el cuadro (reutiliza los mismos modales/egresos de caja de la gestión de vendedores) ----
+function _miscomVendedorSel() {
+    const id = window._comisionesVendedoresState.misComVendedor;
+    return StorageService.get('vendedores', []).find(v => String(v.id) === String(id)) || null;
+}
+function _miscomRefrescar() {
+    if (document.getElementById('misComisionesContenido') && typeof renderMisComisiones === 'function') renderMisComisiones();
+}
+function _miscomBonoDesel() {
+    const st = window._comisionesVendedoresState;
+    return st.misComBonoDesel || (st.misComBonoDesel = {});
+}
+function _miscomToggleBono(id, on) {
+    const ds = _miscomBonoDesel();
+    if (on) delete ds[id]; else ds[id] = true;
+    renderMisComisiones();
+}
+function _miscomPagarComisiones() {
+    if (!(typeof _esAdmin === 'function' && _esAdmin())) return alert('Solo el administrador puede registrar pagos.');
+    const v = _miscomVendedorSel();
+    if (!v) return alert('Elige un vendedor.');
+    // Solo ventas desde la fecha de arranque: lo anterior no se toca.
+    abrirModalLiquidacionComisiones(v.id, MISCOM_FECHA_INICIO, '');
+}
+function _miscomPagarBonos() {
+    if (!(typeof _esAdmin === 'function' && _esAdmin())) return alert('Solo el administrador puede registrar pagos.');
+    const v = _miscomVendedorSel();
+    if (!v) return alert('Elige un vendedor.');
+    const d = _miscomCalcular(v.id);
+    const ds = _miscomBonoDesel();
+    const elegidas = d.porPagar.filter(x => !ds[x.id]);
+    if (!elegidas.length) return alert('⚠️ Marca al menos una cuenta para pagar su bono.');
+    const sel = _bonoSel();
+    Object.keys(sel).forEach(k => delete sel[k]);
+    elegidas.forEach(x => { sel[x.id] = true; });
+    abrirModalLiquidacionBonoSaldada(v.id);
+}
+
+function _miscomSetVendedor(valor) {
+    window._comisionesVendedoresState.misComVendedor = valor;
+    renderMisComisiones();
+}
+
+function _miscomProductosTexto(productos) {
+    const p = (Array.isArray(productos) ? productos : []).filter(Boolean);
+    if (!p.length) return 'Sin detalle';
+    return p.length > 2 ? `${p.slice(0, 2).join(', ')} +${p.length - 2} más` : p.join(', ');
+}
+
+function renderMisComisiones() {
+    const cont = document.getElementById('misComisionesContenido');
+    if (!cont) return;
+    const ses = (typeof getSesion === 'function') ? getSesion() : null;
+    const esAdmin = ses?.rol === 'admin';
+    const vendedores = StorageService.get('vendedores', []);
+    // 🔒 Solo administrador: el vendedor no ve este cuadro (ni por menú ni por URL).
+    if (!esAdmin) {
+        cont.innerHTML = '<p style="color:#9ca3af;text-align:center;padding:24px;">Sección disponible solo para el administrador.</p>';
+        return;
+    }
+    const st = window._comisionesVendedoresState;
+    if (!st.misComVendedor) st.misComVendedor = String((vendedores.find(v => v.activo !== false) || vendedores[0] || {}).id ?? '');
+    const vendedor = vendedores.find(v => String(v.id) === String(st.misComVendedor)) || null;
+    const fechaInicioTxt = _comAbonoFechaCorta(MISCOM_FECHA_INICIO);
+    const selector = `<div style="margin-bottom:14px;"><label style="font-size:12px;font-weight:bold;color:#374151;">VENDEDOR</label><br>
+        <select onchange="_miscomSetVendedor(this.value)" style="padding:8px;border:1px solid #d1d5db;border-radius:6px;margin-top:4px;">
+          ${vendedores.map(v => `<option value="${_vendEsc(v.id)}" ${vendedor && String(v.id) === String(vendedor.id) ? 'selected' : ''}>${_vendEsc(v.nombre)}</option>`).join('')}
+        </select></div>`;
+
+    if (!vendedor) {
+        cont.innerHTML = `${selector}<p style="color:#9ca3af;text-align:center;padding:24px;">No hay vendedores registrados.</p>`;
+        return;
+    }
+
+    const d = _miscomCalcular(vendedor.id);
+    const card = 'background:white;border-radius:12px;padding:14px;margin-bottom:12px;box-shadow:0 1px 4px rgba(0,0,0,0.07);';
+    const chip = (txt, bg, fg) => `<span style="display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:bold;background:${bg};color:${fg};">${txt}</span>`;
+    const colorTipo = { Contado: ['#dcfce7', '#166534'], Crédito: ['#dbeafe', '#1e40af'], Apartado: ['#fef3c7', '#92400e'], Recuperación: ['#f3e8ff', '#6b21a8'] };
+    const fila = (izq, der) => `<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid #f3f4f6;">${izq}<div style="text-align:right;flex-shrink:0;">${der}</div></div>`;
+
+    // ---- Resumen "Te debemos hoy" ----
+    const lineaResumen = (txt, monto, color, signo) => `<div style="display:flex;justify-content:space-between;padding:3px 0;font-size:14px;"><span style="opacity:.9;">${txt}</span><strong style="color:${color || 'inherit'};">${signo || ''}${dinero(monto)}</strong></div>`;
+    const hero = `<div style="background:linear-gradient(135deg,#5b21b6,#7c3aed);color:white;border-radius:14px;padding:18px;margin-bottom:12px;">
+        <div style="font-size:12px;letter-spacing:.6px;opacity:.85;">💰 TE DEBEMOS HOY</div>
+        <div style="font-size:40px;font-weight:900;line-height:1.15;">${dinero(d.totalDebido)}</div>
+        <div style="border-top:1px solid rgba(255,255,255,.25);margin-top:10px;padding-top:8px;">
+          ${lineaResumen(`Comisión por ${d.ventas.length} venta(s)`, d.comisionVentas)}
+          ${d.anticipoAplicado > 0 ? lineaResumen('Anticipos que ya recibiste', d.anticipoAplicado, '#fecaca', '− ') : ''}
+          ${lineaResumen(`Bono por ${d.porPagar.length} cuenta(s) saldada(s)`, d.bonoPorPagar)}
+        </div>
+        ${d.anticipoSobrante > 0 ? `<div style="margin-top:8px;font-size:12px;opacity:.9;">Te quedan ${dinero(d.anticipoSobrante)} de anticipo por descontar de próximas comisiones.</div>` : ''}
+      </div>`;
+
+    // ---- A) Lo que vendiste ----
+    const filasVentas = d.ventas.map(x => {
+        const [bg, fg] = colorTipo[x.tipo] || ['#e5e7eb', '#374151'];
+        return fila(
+            `<div style="min-width:0;"><div style="font-weight:bold;color:#111827;">${_vendEsc(_miscomProductosTexto(x.productos))}</div>
+               <div style="font-size:12px;color:#6b7280;">${_vendEsc(x.cliente)} · ${x.fecha ? _comAbonoFechaCorta(x.fecha) : '-'} · ${chip(x.tipo, bg, fg)}${x.cancelada ? ' ' + chip('⚠️ Venta cancelada', '#fee2e2', '#991b1b') : ''}</div></div>`,
+            `<div style="font-size:11px;color:#9ca3af;">Venta ${dinero(x.venta)}</div><div style="font-weight:bold;font-size:17px;color:#7c3aed;">${dinero(x.comision)}</div>`);
+    }).join('');
+    const seccionVentas = `<div style="${card}">
+        <h3 style="margin:0 0 2px;color:#0f172a;font-size:16px;">🛒 Lo que vendiste</h3>
+        <p style="margin:0 0 6px;font-size:12px;color:#6b7280;">Ventas desde el ${fechaInicioTxt} cuya comisión aún no se te paga.</p>
+        ${filasVentas || '<p style="color:#9ca3af;text-align:center;padding:14px 0;margin:0;">Sin comisiones pendientes de ventas.</p>'}
+        ${d.ventas.length ? `<div style="display:flex;justify-content:space-between;padding-top:10px;font-weight:bold;"><span>Total comisión por ventas</span><span style="color:#7c3aed;">${dinero(d.comisionVentas)}</span></div>` : ''}
+        ${d.ventas.some(x => x.cancelada) ? '<p style="margin:8px 0 0;font-size:12px;color:#991b1b;">Hay ventas canceladas cuya comisión sigue pendiente: se incluyen en el pago. Revísalas antes de pagar.</p>' : ''}
+        ${d.ventas.length ? `<button onclick="_miscomPagarComisiones()" style="width:100%;margin-top:12px;padding:12px;background:#7c3aed;color:white;border:none;border-radius:8px;cursor:pointer;font-weight:bold;font-size:14px;">🧮 Pagar comisión de ventas · ${dinero(d.comisionNeta)}${d.anticipoAplicado > 0 ? ' (neto de anticipos)' : ''}</button>` : ''}
+      </div>`;
+
+    // ---- B) Lo que has cobrado (crédito) y el bono que te toca ----
+    const barra = (cobrado, total) => {
+        const pct = total > 0 ? Math.max(0, Math.min(100, Math.round(cobrado / total * 100))) : 0;
+        return `<div style="height:6px;background:#e5e7eb;border-radius:4px;margin:6px 0 3px;overflow:hidden;"><div style="height:100%;width:${pct}%;background:${pct >= 100 ? '#16a34a' : '#7c3aed'};"></div></div>
+                <div style="font-size:12px;color:#6b7280;">Cobrado ${dinero(cobrado)} de ${dinero(total)} · ${pct}%</div>`;
+    };
+    const prod = (x) => `<div style="font-weight:bold;color:#111827;">${_bonoProductosHTML(x.articulos)}</div><div style="font-size:12px;color:#6b7280;">${_vendEsc(x.cliente)} · vendida ${x.fecha ? _comAbonoFechaCorta(x.fecha) : '-'}</div>`;
+    const filaCobro = (x, etiqueta, color, conCheck) => `<div style="padding:10px 0;border-bottom:1px solid #f3f4f6;display:flex;justify-content:space-between;gap:12px;align-items:flex-start;">
+        ${conCheck ? `<input type="checkbox" ${_miscomBonoDesel()[x.id] ? '' : 'checked'} onchange="_miscomToggleBono('${_vendEsc(x.id)}', this.checked)" style="width:20px;height:20px;margin-top:2px;flex-shrink:0;">` : ''}
+        <div style="min-width:0;flex:1;">${prod(x)}${barra(x.cobrado, x.total)}</div>
+        <div style="text-align:right;flex-shrink:0;"><div style="font-size:11px;color:${color};font-weight:bold;">${etiqueta}</div><div style="font-weight:bold;font-size:17px;color:${color};">${dinero(x.bono)}</div>${x.fechaSaldada ? `<div style="font-size:11px;color:#9ca3af;">saldada ${_comAbonoFechaCorta(x.fechaSaldada)}</div>` : ''}</div>
+      </div>`;
+    const seccionPorPagar = `<div style="${card}">
+        <h3 style="margin:0 0 2px;color:#0f172a;font-size:16px;">✅ Cuentas que ya se cobraron completas</h3>
+        <p style="margin:0 0 6px;font-size:12px;color:#6b7280;">El cliente ya terminó de pagar: este bono ya es tuyo y está por pagarse.</p>
+        ${d.porPagar.map(x => filaCobro(x, 'BONO POR PAGAR', '#16a34a', true)).join('') || '<p style="color:#9ca3af;text-align:center;padding:14px 0;margin:0;">Ninguna cuenta saldada con bono pendiente.</p>'}
+        ${d.porPagar.length ? `<div style="display:flex;justify-content:space-between;padding-top:10px;font-weight:bold;"><span>Total bono por pagar</span><span style="color:#16a34a;">${dinero(d.bonoPorPagar)}</span></div>
+          <button onclick="_miscomPagarBonos()" style="width:100%;margin-top:12px;padding:12px;background:#16a34a;color:white;border:none;border-radius:8px;cursor:pointer;font-weight:bold;font-size:14px;">🏁 Pagar bono de ${d.porPagar.filter(x => !_miscomBonoDesel()[x.id]).length} cuenta(s) marcada(s) · ${dinero(_miscomR2(d.porPagar.filter(x => !_miscomBonoDesel()[x.id]).reduce((s, x) => s + x.bono, 0)))}</button>` : ''}
+      </div>`;
+    const cobradoCartera = _miscomR2(d.alSaldar.reduce((s, x) => s + x.cobrado, 0));
+    const totalCartera = _miscomR2(d.alSaldar.reduce((s, x) => s + x.total, 0));
+    const seccionAlSaldar = `<details style="${card}">
+        <summary style="cursor:pointer;list-style:none;">
+          <h3 style="margin:0;color:#374151;font-size:16px;display:inline;">⏳ Por ganar: cuentas que aún están pagando</h3>
+          <div style="font-size:12px;color:#6b7280;margin-top:4px;">${d.alSaldar.length} cuenta(s) · llevan cobrado ${dinero(cobradoCartera)} de ${dinero(totalCartera)} · bono de <strong>${dinero(d.porGanar)}</strong> cuando se saldan (aún no se te debe)</div>
+        </summary>
+        <div style="margin-top:6px;">${d.alSaldar.map(x => filaCobro(x, 'AL SALDAR', '#6b7280')).join('') || '<p style="color:#9ca3af;text-align:center;padding:14px 0;margin:0;">Sin cuentas en curso.</p>'}</div>
+      </details>`;
+
+    cont.innerHTML = `${selector}${hero}${seccionVentas}${seccionPorPagar}${seccionAlSaldar}
+      <p style="font-size:11px;color:#9ca3af;text-align:center;margin:6px 0 0;">Solo se cuentan ventas desde el ${fechaInicioTxt}. La comisión se paga al cerrar la venta; el bono se paga cuando el cliente termina de pagar su crédito.</p>`;
+}
+
+window.renderMisComisiones = renderMisComisiones;
+window._miscomSetVendedor = _miscomSetVendedor;
+window._miscomPagarComisiones = _miscomPagarComisiones;
+window._miscomPagarBonos = _miscomPagarBonos;
+window._miscomToggleBono = _miscomToggleBono;
+window.calcularMisComisiones = _miscomCalcular;
