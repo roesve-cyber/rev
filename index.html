@@ -214,9 +214,16 @@
 </div>
 
         <div class="menu-item">
+            <button class="btn-desplegable" onclick="toggleSubmenu('sub-vendedores')">👤 VENDEDORES <span>▾</span></button>
+            <div id="sub-vendedores" class="submenu oculto-submenu">
+                <button onclick="navA('mis-comisiones'); if(typeof renderMisComisiones === 'function') renderMisComisiones();" style="color:#7c3aed; font-weight:bold;">💰 Comisiones por vendedor</button>
+                <button onclick="navA('vendedores');renderGestionVendedores();">👤 Gestión de Vendedores</button>
+            </div>
+        </div>
+
+        <div class="menu-item">
             <button class="btn-desplegable" onclick="toggleSubmenu('sub-config-ext')">⚙️ CONFIGURACIÓN <span>▾</span></button>
             <div id="sub-config-ext" class="submenu oculto-submenu">
-                <button onclick="navA('vendedores');renderGestionVendedores();">👤 Vendedores</button>
                 <button onclick="navA('descuentos');renderGestionDescuentos();">🎯 Descuentos y Promos</button>
                 <button onclick="navA('puntos'); if(typeof renderPanelPuntos === 'function') renderPanelPuntos();">&#11088; Puntos y Fidelidad</button>
                 <button onclick="navA('configuracion-nube');">☁️ Nube y Respaldos</button>
@@ -452,6 +459,13 @@
 
 <div id="mi-cartera-dia" class="vista oculto">
     <div id="mi-cartera-dia-contenido"></div>
+</div>
+
+<div id="mis-comisiones" class="vista oculto">
+    <div class="vista-header">
+        <h2>💰 Comisiones por vendedor</h2>
+    </div>
+    <div id="misComisionesContenido"></div>
 </div>
 
 <div id="cupones-activos" class="vista oculto">
@@ -1358,7 +1372,7 @@
 <script src="js/modules/cotizaciones.js?v=11"></script>
 <script src="js/modules/puntos.js?v=1"></script>
 <script src="js/modules/descuentos.js"></script>
-<script src="js/modules/vendedores.js?v=2"></script>
+<script src="js/modules/vendedores.js?v=3"></script>
 <script src="js/modules/corte-caja.js?v=12"></script>
 <script src="js/modules/gastos.js?v=6"></script>
 <script src="js/modules/finanzas-estados.js?v=9"></script>
