@@ -1,0 +1,183 @@
+// =====================================================================
+// 🧮 CONSISTENCIA ABONO ↔ CAJA (chequeo automático)
+// ---------------------------------------------------------------------
+// Cada abono a crédito deja DOS huellas que deben coincidir:
+//   (1) el abono dentro de cuentasPorCobrar.abonos  (cuenta, monto, idOperacion)
+//   (2) UN movimiento de ingreso en movimientosCaja  (referencia ABONO-<folio>)
+// Este módulo compara ambos y detecta, por folio:
+//   • duplicado      → más de un movimiento para el mismo abono
+//   • cuenta-distinta→ el movimiento quedó en otra cuenta que la del abono
+//   • monto-distinto → el movimiento no tiene el mismo importe que el abono
+//   • sin-abono      → movimiento de caja que ya no corresponde a ningún abono
+//   • sin-movimiento → abono sin movimiento de caja
+// Corre solo (admin): al abrir el sistema, y al abrir Corte de Caja.
+// Solo LEE; el botón "Eliminar sobrantes" borra únicamente duplicados /
+// movimientos sin abono / de cuenta distinta (con confirmación y bitácora).
+// Ignora movimientos ya reversados por cancelación (reversadoCancelacion).
+// No revisa cuentas MIG- (sus movimientos históricos no llevan idOperacion).
+// =====================================================================
+(function () {
+    'use strict';
+
+    const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+    const leer = (t) => { try { const v = StorageService.get(t, []); return Array.isArray(v) ? v : []; } catch (e) { return []; } };
+    const esc = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const dinero = (v) => '$' + num(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const vigente = (a) => a && !a.cancelado && !a.canceladoPorVenta && !a.canceladoPorApartado && !a.eliminadoAuditoria;
+    const esAdmin = () => (typeof window.esAdmin === 'function') ? !!window.esAdmin() : false;
+    const claveMov = (id) => String(id).replace(/\//g, '-').slice(0, 400);
+
+    const TXT = {
+        'duplicado': 'Movimiento duplicado',
+        'cuenta-distinta': 'Cuenta distinta a la del abono',
+        'monto-distinto': 'Monto distinto',
+        'sin-abono': 'Caja sin abono',
+        'sin-movimiento': 'Abono sin movimiento de caja'
+    };
+    // Estos tipos se pueden borrar con seguridad (el abono correcto ya existe o no existe abono).
+    const BORRABLES = new Set(['duplicado', 'cuenta-distinta', 'sin-abono']);
+
+    function verificar() {
+        const cuentas = leer('cuentasPorCobrar');
+        const movs = leer('movimientosCaja');
+        const porRef = new Map();
+        movs.forEach((m) => {
+            const r = String(m.referencia || '');
+            if (!r.startsWith('ABONO-')) return;
+            if (!porRef.has(r)) porRef.set(r, []);
+            porRef.get(r).push(m);
+        });
+        const hallazgos = [];
+        const agrega = (tipo, folio, m, ab, extra) => hallazgos.push({
+            tipo, folio, movId: m ? m.id : null,
+            cuentaMov: m ? (m.etiquetaCuenta || m.cuenta) : '', cuentaAbono: ab ? (ab.etiquetaCuenta || ab.cuentaId) : '',
+            montoMov: m ? num(m.monto) : null, montoAbono: ab ? num(ab.monto) : null, detalle: extra || ''
+        });
+
+        cuentas.forEach((c) => {
+            const folio = String(c.folio || '');
+            if (!folio || folio.toUpperCase().startsWith('MIG-')) return;
+            const delFolio = (porRef.get(`ABONO-${folio}`) || []).filter((m) => String(m.tipo || '').toLowerCase() === 'ingreso' && m.idOperacion && !m.reversadoCancelacion);
+            const usados = new Set();
+            (c.abonos || []).filter(vigente).forEach((ab) => {
+                const idOp = String(ab.idOperacion || ab.idCuarentena || ab.id || '');
+                if (!idOp) return;
+                const cuentaAb = String(ab.cuentaId || ab.medioPago || 'efectivo');
+                const cand = delFolio.filter((m) => String(m.idOperacion) === idOp);
+                if (!cand.length) { agrega('sin-movimiento', folio, null, ab); return; }
+                const buenos = cand.filter((m) => String(m.cuenta) === cuentaAb && Math.abs(num(m.monto) - num(ab.monto)) < 0.01);
+                const conservar = buenos.find((m) => m.folio) || buenos[0];
+                if (conservar) {
+                    usados.add(conservar.id);
+                } else {
+                    // Ninguno coincide del todo: se conserva el de misma cuenta (si hay) para señalar monto, y el resto cuenta como sobrante.
+                    const mismaCuenta = cand.find((m) => String(m.cuenta) === cuentaAb);
+                    if (mismaCuenta) { usados.add(mismaCuenta.id); agrega('monto-distinto', folio, mismaCuenta, ab); }
+                }
+            });
+            delFolio.forEach((m) => {
+                if (usados.has(m.id)) return;
+                const idOp = String(m.idOperacion);
+                const ab = (c.abonos || []).filter(vigente).find((a) => String(a.idOperacion || a.idCuarentena || a.id || '') === idOp);
+                if (!ab) agrega('sin-abono', folio, m, null, 'El abono ya no existe en la cuenta');
+                else if (String(m.cuenta) !== String(ab.cuentaId || ab.medioPago || 'efectivo') && Math.abs(num(m.monto) - num(ab.monto)) < 0.01) {
+                    // ¿hay ya otro movimiento correcto? entonces este es el viejo de la cuenta equivocada
+                    agrega('cuenta-distinta', folio, m, ab, 'Mismo abono, registrado en otra cuenta');
+                } else agrega('duplicado', folio, m, ab, 'Segundo movimiento para el mismo abono');
+            });
+        });
+        return hallazgos;
+    }
+
+    async function borrarMovimientos(ids) {
+        const set = new Set(ids.map(String));
+        const movs = leer('movimientosCaja');
+        StorageService.set('movimientosCaja', movs.filter((m) => !set.has(String(m.id))));
+        if (window._firebaseActivo && window._db) {
+            const col = window._db.collection('posData').doc('movimientosCaja').collection('registros');
+            await Promise.all(ids.map((id) => col.doc(claveMov(id)).delete().catch((e) => console.warn('No se pudo borrar en Firestore:', id, e))));
+        }
+    }
+
+    function cerrar() { document.querySelector('[data-modal="auditoria-consistencia-abonos"]')?.remove(); }
+
+    window.abrirAuditoriaConsistenciaAbonos = function () {
+        const h = verificar();
+        cerrar();
+        const borrables = h.filter((x) => BORRABLES.has(x.tipo));
+        const filas = h.length ? h.map((x) => `
+            <tr>
+                <td style="padding:8px;font-weight:bold;">${esc(x.folio)}</td>
+                <td style="padding:8px;">${esc(TXT[x.tipo])}</td>
+                <td style="padding:8px;">${esc(x.cuentaMov || '—')}${x.cuentaAbono && x.cuentaAbono !== x.cuentaMov ? ` <span style="color:#64748b">(abono: ${esc(x.cuentaAbono)})</span>` : ''}</td>
+                <td style="padding:8px;text-align:right;">${x.montoMov != null ? dinero(x.montoMov) : '—'}${x.montoAbono != null && x.montoAbono !== x.montoMov ? ` <span style="color:#64748b">(abono: ${dinero(x.montoAbono)})</span>` : ''}</td>
+                <td style="padding:8px;color:#64748b;">${esc(x.detalle)}</td>
+            </tr>`).join('')
+            : `<tr><td colspan="5" style="padding:24px;text-align:center;color:#166534;font-weight:bold;">✅ Todos los abonos cuadran con caja</td></tr>`;
+        document.body.insertAdjacentHTML('beforeend', `
+        <div data-modal="auditoria-consistencia-abonos" style="position:fixed;inset:0;background:rgba(15,23,42,0.75);z-index:9999;display:flex;justify-content:center;align-items:flex-start;overflow:auto;padding:20px;">
+            <div style="background:#fff;border-radius:14px;max-width:1000px;width:100%;padding:20px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+                    <h2 style="margin:0;">🧮 Consistencia abono ↔ caja</h2>
+                    <button onclick="document.querySelector('[data-modal=&quot;auditoria-consistencia-abonos&quot;]').remove()" style="border:none;background:#f1f5f9;border-radius:8px;padding:8px 14px;cursor:pointer;font-weight:bold;">✕ Cerrar</button>
+                </div>
+                <div style="overflow:auto;"><table style="width:100%;border-collapse:collapse;font-size:14px;">
+                    <thead><tr style="background:#f1f5f9;text-align:left;"><th style="padding:8px;">Folio</th><th style="padding:8px;">Problema</th><th style="padding:8px;">Cuenta (caja)</th><th style="padding:8px;text-align:right;">Monto (caja)</th><th style="padding:8px;">Detalle</th></tr></thead>
+                    <tbody>${filas}</tbody></table></div>
+                ${borrables.length ? `<div style="margin-top:14px;text-align:right;"><button onclick="_consistenciaAbonosLimpiar()" style="border:none;background:#dc2626;color:#fff;border-radius:8px;padding:10px 16px;cursor:pointer;font-weight:bold;">🗑️ Eliminar ${borrables.length} movimiento(s) sobrante(s)</button></div>` : ''}
+            </div>
+        </div>`);
+    };
+
+    window._consistenciaAbonosLimpiar = async function () {
+        if (!esAdmin()) return alert('Solo administradores.');
+        const borrables = verificar().filter((x) => BORRABLES.has(x.tipo) && x.movId != null);
+        if (!borrables.length) return;
+        if (!confirm(`Se eliminarán ${borrables.length} movimiento(s) de caja sobrantes (duplicados, de cuenta equivocada o sin abono).\n\nEl movimiento correcto de cada abono NO se toca.\n\n¿Continuar?`)) return;
+        await borrarMovimientos(borrables.map((x) => x.movId));
+        if (window.AuditService?.log) {
+            window.AuditService.log({ accion: 'LIMPIEZA_CONSISTENCIA_ABONOS', modulo: 'Auditoría', entidad: 'MovimientoCaja', entidadId: 'varios', detalle: `Eliminados ${borrables.length} movimientos de abono sobrantes`, severidad: 'riesgo', datos: { borrables } });
+        }
+        alert('Listo. Recarga la app para ver los saldos actualizados.');
+        window.abrirAuditoriaConsistenciaAbonos();
+    };
+
+    // ── Aviso automático (solo admin, sin bloquear nada) ─────────────
+    let ultimoAviso = 0;
+    function avisar(origen) {
+        try {
+            if (!esAdmin()) return;
+            if (Date.now() - ultimoAviso < 10 * 60 * 1000) return;
+            const h = verificar();
+            if (!h.length) return;
+            ultimoAviso = Date.now();
+            document.getElementById('aviso-consistencia-abonos')?.remove();
+            const d = document.createElement('div');
+            d.id = 'aviso-consistencia-abonos';
+            d.style.cssText = 'position:fixed;bottom:16px;right:16px;z-index:9998;background:#fff7ed;border:2px solid #f97316;border-radius:12px;padding:12px 14px;max-width:320px;box-shadow:0 6px 20px rgba(0,0,0,.2);font-size:14px;';
+            d.innerHTML = `<b>⚠️ ${h.length} abono(s) no cuadran con caja</b><div style="margin:6px 0;color:#475569;">${esc(origen)}: revisa antes de hacer el corte.</div>
+                <button onclick="this.parentNode.remove();abrirAuditoriaConsistenciaAbonos()" style="border:none;background:#f97316;color:#fff;border-radius:8px;padding:6px 12px;cursor:pointer;font-weight:bold;">Revisar</button>
+                <button onclick="this.parentNode.remove()" style="border:none;background:#f1f5f9;border-radius:8px;padding:6px 12px;cursor:pointer;margin-left:6px;">Luego</button>`;
+            document.body.appendChild(d);
+        } catch (e) { console.warn('Chequeo de consistencia falló:', e); }
+    }
+
+    // Al abrir el sistema (damos tiempo a que termine la sincronización inicial).
+    setTimeout(() => avisar('Al iniciar'), 20000);
+    // Al abrir Corte de Caja.
+    const _t = setInterval(() => {
+        if (typeof window.renderCorteCaja === 'function' && !window.renderCorteCaja._consistenciaWrap) {
+            const orig = window.renderCorteCaja;
+            window.renderCorteCaja = function () {
+                const r = orig.apply(this, arguments);
+                setTimeout(() => avisar('Corte de caja'), 300);
+                return r;
+            };
+            window.renderCorteCaja._consistenciaWrap = true;
+            clearInterval(_t);
+        }
+    }, 1000);
+    setTimeout(() => clearInterval(_t), 60000);
+
+    window._verificarConsistenciaAbonos = verificar;
+})();
