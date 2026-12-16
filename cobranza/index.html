@@ -1079,6 +1079,9 @@ function bloqueVisor(r) {
   } else if (P.tipo === 'pronto_pago_flat') {
     adel = `<div class="visor-tarjeta v-gris"><div class="t">💸 Pago adelantado · liquidar hoy</div><div class="g">${dinero(P.montoLiquidacion)}</div>
       <div class="s">Dentro de su plazo, se liquida con el saldo vigente. Esta venta <b>no genera cupón</b> (es anterior al esquema de cupones).</div></div>`;
+  } else if (P.tipo === 'negociada') {
+    adel = `<div class="visor-tarjeta v-gris"><div class="t">💸 Pago adelantado · liquidar hoy</div><div class="g">${dinero(P.montoLiquidacion)}</div>
+      <div class="s">Precio negociado: se liquida con el saldo vigente, sin descuento por pago anticipado${P.negociada && P.negociada.sinCupon ? ' y <b>sin cupón</b>' : ''}.${r.moratorios > 0.01 ? `<br>Más moratorios: ${dinero(r.moratorios)}.` : ''}</div></div>`;
   } else if (P.tipo === 'fuera_de_plazo') {
     adel = `<div class="visor-tarjeta v-gris"><div class="t">💸 Liquidar hoy</div><div class="g">${dinero(P.montoLiquidacion)}</div>
       <div class="s">Ya pasó su plazo pactado: se liquida el saldo vigente, sin cupón.${r.moratorios > 0.01 ? `<br>Más moratorios: ${dinero(r.moratorios)}.` : ''}</div></div>`;

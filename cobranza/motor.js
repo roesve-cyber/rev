@@ -173,6 +173,18 @@
 
     function mesesPlan(c) { return Number(c?.plan?.meses || c?.plazoMeses || c?.meses || 0); }
 
+    // 🔒 Condición negociada (misma regla que _cxcCondicionNegociadaVigente en cxc.js): el admin marca una venta
+    // con precio negociado para que no dé cupón (sinCupon) y/o no baje el precio por pago anticipado (precioFijo).
+    // Solo rige mientras la cuenta siga en el plazo en el que se negoció.
+    function condicionNegociadaVigente(c) {
+        const n = c && c.condicionNegociada;
+        if (!n || (!n.sinCupon && !n.precioFijo)) return null;
+        const actual = mesesPlan(c);
+        const negociado = Number(n.meses || 0);
+        if (negociado > 0 && actual !== negociado) return null;
+        return { sinCupon: !!n.sinCupon, precioFijo: !!n.precioFijo, meses: negociado || actual };
+    }
+
     // Total que debe el cliente en una cuenta MIGRADA (sin plan.total): el total de la venta migrada,
     // menos el enganche. NO es plan.totalTeorico (abono x pagos de la reconciliación manual), que
     // incluía un financiamiento que nunca se cargó al saldo y quedaba por encima del total real.
@@ -343,14 +355,15 @@
         const enganche = Number(c.engancheRecibido || c.enganche || 0);
         const capitalContado = Math.max(0, importeContado(c) - enganche);
         const ventaEsNueva = folioEsConsecutivoNuevo(c.folio);
-        const esPlan1Mes = meses === 1;
-        const cupon = (aunEnPlazo && ventaEsNueva && !esPlan1Mes)
+        const negociada = condicionNegociadaVigente(c);
+        const esPlan1Mes = meses === 1 && !(negociada && negociada.precioFijo);
+        const cupon = (aunEnPlazo && ventaEsNueva && meses !== 1 && !(negociada && negociada.sinCupon))
             ? cuponTopadoParaPlazo(meses, capitalContado, c.periodicidad || 'semanal', totalFinanciado, cfg) : 0;
         const fechaLimite = new Date(fechaVenta.getTime() + Math.round(diasPlazo) * MS_DIA);
 
         return {
             folio: c.folio, saldoActual, mesesPlan: meses, diasDesdeVenta, diasRestantes, aunEnPlazo, semaforo,
-            ventaEsNueva, esPlan1Mes, totalFinanciado,
+            ventaEsNueva, esPlan1Mes, negociada, totalFinanciado,
             porcentajeCupon: totalFinanciado > 0 ? Math.round((cupon / totalFinanciado) * 1000) / 10 : 0,
             cuponSiLiquidaHoy: cupon, fechaLimite,
             mesesNuevoSiBrinca: meses < 6 ? meses + 1 : null
@@ -388,6 +401,9 @@
         const diasPlazoOriginal = meses > 0 ? meses * 30.44 : Infinity;
         const aunEnPlazo = diasDesdeVenta < diasPlazoOriginal;
         const liquidaria = montoAbono >= saldoActual - 0.01;
+        const negociada = condicionNegociadaVigente(c);
+        const negPrecioFijo = !!(negociada && negociada.precioFijo);
+        const negSinCupon = !!(negociada && negociada.sinCupon);
 
         if (!aunEnPlazo) {
             return { ...base, liquidaria, faltante: Math.max(0, saldoActual - montoAbono),
@@ -395,7 +411,7 @@
                 mensaje: 'Ya pasó su plazo pactado: se liquida con el saldo vigente, sin cupón.' };
         }
 
-        if (meses === 1) {
+        if (meses === 1 && !negPrecioFijo) {
             const montoContado = Math.max(0, capitalContado - pagado);
             const montoLiquidacion = Math.min(montoContado, saldoActual);
             return { ...base,
@@ -408,7 +424,7 @@
         }
 
         // 📜 Venta anterior a cupones: rige la escalera (precio del plazo en el que va), sin cupón.
-        if (ventaEraPreCupones(c.folio)) {
+        if (ventaEraPreCupones(c.folio) && !negPrecioFijo) {
             const esc = precioEscaleraVigente(c, saldoActual, pagado, diasDesdeVenta, cfg);
             if (esc) {
                 return { ...base,
@@ -426,8 +442,16 @@
         const totalFinanciado = Number(c?.plan?.total || 0);
         // Igual que el sistema: el beneficio se calcula siempre; el cupón solo se EMITE si la
         // venta es "nueva" (folio VTA-00000) -- ver emiteCupon abajo.
-        const beneficio = cuponTopadoParaPlazo(meses, capitalContado, periodicidad, totalFinanciado, cfg);
+        const beneficio = (negSinCupon || meses === 1 || (negPrecioFijo && ventaEraPreCupones(c.folio))) ? 0 : cuponTopadoParaPlazo(meses, capitalContado, periodicidad, totalFinanciado, cfg);
         const porcentajeCupon = totalFinanciado > 0 ? Math.round((beneficio / totalFinanciado) * 1000) / 10 : 0;
+        if (negociada && beneficio <= 0.01) {
+            const quita = [negSinCupon ? 'sin cupón de pronto pago' : '', negPrecioFijo ? 'sin precio menor por pago anticipado' : ''].filter(Boolean).join(' y ');
+            return { ...base,
+                aplica: false, liquidaria, beneficio: 0, montoLiquidacion: saldoActual,
+                faltante: Math.max(0, saldoActual - montoAbono),
+                tipo: 'negociada', porcentajeCupon: 0, negociada,
+                mensaje: `Precio negociado (${quita}): se liquida con el saldo vigente ${dinero(saldoActual)}.` };
+        }
         return { ...base,
             aplica: liquidaria && beneficio > 0.01,
             liquidaria, beneficio, montoLiquidacion: saldoActual,
@@ -646,7 +670,7 @@
         nombreCliente, productoCuenta, fechaVentaDate, importeContado, mesesPlan, totalMigrado,
         moratoriosPendientes, abonosValidos, totalPagado,
         estadoCuenta, calcularCuponPronto, planesConCuponTopado, cuponTopadoParaPlazo,
-        estadoPlazoCuenta, evaluarPoliticaPagoAnticipado, precioEscaleraVigente, ventaEraPreCupones,
+        estadoPlazoCuenta, evaluarPoliticaPagoAnticipado, precioEscaleraVigente, ventaEraPreCupones, condicionNegociadaVigente,
         escaleraPlanes, escaleraVisor, proyectarSaltoPlazo, detectarSaltoPlazo,
         resumenCuenta, construirAbonoBoveda
     };
