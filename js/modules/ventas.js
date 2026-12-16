@@ -3487,7 +3487,17 @@ function generarLeyendaPagare(datosVenta, totalAPagar, esCompacta = false) {
     // fija aquí el porcentaje exacto (se calcula con la política vigente
     // al momento de liquidar, ver Simulador de Tasa y Pronto Pago) para no
     // dejar en el contrato impreso una cifra que pueda quedar desactualizada.
-    const clausulaCupon = ` El cliente podrá acceder a la Política de Pago Anticipado vigente: si liquida su cuenta dentro del plazo aquí pactado, en el plan de 1 mes se le respeta el precio de contado real de la mercancía (sin el interés de este plan); en plazos mayores recibe un cupón de saldo a favor -- vigente 3 meses, aplicable en su siguiente compra -- calculado conforme a las reglas vigentes al momento de liquidar. Consulte el detalle y el monto estimado de su cupón en este mismo comprobante.`;
+    const _negC = datosVenta.condicionNegociada || null;
+    const _mesesC = Number(datosVenta.plan?.meses || 0);
+    let clausulaCupon;
+    if (!_negC || (!_negC.sinCupon && !_negC.precioFijo)) {
+        clausulaCupon = ` El cliente podrá acceder a la Política de Pago Anticipado vigente: si liquida su cuenta dentro del plazo aquí pactado, en el plan de 1 mes se le respeta el precio de contado real de la mercancía (sin el interés de este plan); en plazos mayores recibe un cupón de saldo a favor -- vigente 3 meses, aplicable en su siguiente compra -- calculado conforme a las reglas vigentes al momento de liquidar. Consulte el detalle y el monto estimado de su cupón en este mismo comprobante.`;
+    } else if (_mesesC === 1) {
+        // 🔒 Precio negociado: solo se menciona lo que de verdad aplica; si no aplica nada, no se escribe nada.
+        clausulaCupon = _negC.precioFijo ? '' : ` El cliente podrá acceder a la Política de Pago Anticipado vigente: si liquida su cuenta dentro del plazo aquí pactado, se le respeta el precio de contado real de la mercancía (sin el interés de este plan).`;
+    } else {
+        clausulaCupon = _negC.sinCupon ? '' : ` El cliente podrá acceder a la Política de Pago Anticipado vigente: si liquida su cuenta dentro del plazo aquí pactado, recibe un cupón de saldo a favor -- vigente 3 meses, aplicable en su siguiente compra -- calculado conforme a las reglas vigentes al momento de liquidar. Consulte el detalle y el monto estimado de su cupón en este mismo comprobante.`;
+    }
 
     if (esCompacta) {
         return `PAGARÉ: Yo ${cliente} me obligo a pagar a la orden de Roberto Escobedo Vega la cantidad de ${dinero(totalAPagar)} conforme al calendario de pagos; incumplimiento genera interés moratorio del 2% mensual; firmado  en Santiago Cuaula Tlaxcala el ${fecha}.${clausulaCupon}`;
