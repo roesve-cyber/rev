@@ -1563,7 +1563,8 @@ window.verDetalleCompra = function(idCuenta) {
         filasOrdenadas.push(`
             <tr style="border-bottom:1px solid #e2e8f0; background:#f0fdf4;">
                 <td style="padding:10px;">${fechaAb}</td>
-                <td style="padding:10px;">Abono — ${ab.cuenta || 'No especificado'}</td>
+                <td style="padding:10px;">Abono — ${ab.cuenta || 'No especificado'}
+                    <button onclick="anularPagoProveedor('${c.id}','${ab.fecha}',${parseFloat(ab.monto) || 0})" title="Anular este pago" style="margin-left:8px;padding:2px 8px;background:#fff;color:#dc2626;border:1px solid #fca5a5;border-radius:5px;font-size:11px;font-weight:bold;cursor:pointer;">Anular</button></td>
                 <td style="padding:10px;text-align:right;">—</td>
                 <td style="padding:10px;text-align:right;color:#16a34a;font-weight:bold;">${dinero(ab.monto)}</td>
                 <td style="padding:10px;text-align:right;font-weight:bold;color:${saldoCorriente > 0.01 ? '#dc2626' : '#16a34a'};">${dinero(Math.max(0, saldoCorriente))}</td>
@@ -1869,6 +1870,105 @@ window.confirmarAbonoProveedor = function(idCuenta) {
     if (typeof renderCuentasPorPagar === 'function') renderCuentasPorPagar();
 };
 window.confirmarAbonoProveedor = confirmarAbonoProveedor;
+
+// ── Anular un pago a proveedor (deja todo como si nunca se hubiera hecho) ──
+// Revierte: 1) saldo de la cuenta de banco/caja y borra el movimiento,
+// 2) el abono en Cuentas por Pagar, 3) el pago en la Orden de Compra.
+function _borrarMovimientosCajaFirestoreProv(ids) {
+    try {
+        if (!ids || !ids.length) return Promise.resolve();
+        if (!window._firebaseActivo || !window._db) return Promise.resolve();
+        const col = window._db.collection('posData').doc('movimientosCaja').collection('registros');
+        return Promise.all(ids.map(id => {
+            const clave = String(id).replace(/\//g, '-').slice(0, 400);
+            return col.doc(clave).delete().catch(e => console.warn('No se pudo borrar movimientoCaja en Firestore:', clave, e));
+        }));
+    } catch (e) { return Promise.resolve(); }
+}
+
+window.anularPagoProveedor = function(idCuenta, fechaAbono, montoAbono) {
+    if (!_comprasRequireAdmin('Anular pago a proveedor')) return;
+    const monto = Number(montoAbono);
+    if (!(monto > 0)) return alert('Monto inválido.');
+
+    const cuentas = StorageService.get('cuentasPorPagar', []);
+    const cuenta = cuentas.find(c => String(c.id) === String(idCuenta));
+    if (!cuenta) return alert('No encontré la cuenta por pagar.');
+
+    const ordenes = _getOrdenesCompra();
+    const idxOC = ordenes.findIndex(o => String(o.id) === String(cuenta.id) || String(o.id) === String(cuenta.compraId));
+    const oc = idxOC !== -1 ? ordenes[idxOC] : null;
+
+    const mismoPago = p => p && String(p.fecha) === String(fechaAbono) && Math.abs((parseFloat(p.monto) || 0) - monto) < 0.01;
+    const iAb = Array.isArray(cuenta.abonos) ? cuenta.abonos.findIndex(mismoPago) : -1;
+    const iPagoOC = oc && Array.isArray(oc.pagos) ? oc.pagos.findIndex(mismoPago) : -1;
+    if (iAb === -1 && iPagoOC === -1) return alert('No encontré ese pago para anularlo. Cierra y vuelve a abrir el estado de cuenta.');
+    const pago = iAb !== -1 ? cuenta.abonos[iAb] : oc.pagos[iPagoOC];
+    const pagoOC = iPagoOC !== -1 ? oc.pagos[iPagoOC] : null;
+
+    // Localizar el egreso en banco/caja
+    const movs = StorageService.get('movimientosCaja', []);
+    const refProv = `ABONO-PROV-${idCuenta}`;
+    const idOp = (pagoOC && (pagoOC.idOperacion || pagoOC.referencia)) || pago.idOperacion || null;
+    const dia = String(fechaAbono).slice(0, 10);
+    const esEgreso = m => m.tipo === 'egreso' && Math.abs(Number(m.monto) - monto) < 0.01;
+    let mov = null;
+    if (idOp) mov = movs.find(m => esEgreso(m) && (m.idOperacion === idOp || m.referencia === idOp));
+    if (!mov) mov = movs.find(m => esEgreso(m) && m.referencia === refProv && String(m.fecha).slice(0, 10) === dia);
+    if (!mov) mov = movs.find(m => esEgreso(m) && m.referencia === refProv);
+
+    let msj = `¿ANULAR ESTE PAGO A PROVEEDOR?\n\nProveedor: ${cuenta.proveedor || ''}\nMonto: ${dinero(monto)}\nFecha: ${dia}\nCuenta: ${pago.cuenta || '-'}\n\n` +
+        `Se hará como si nunca se hubiera registrado:\n• Se regresa el dinero a la cuenta de banco/caja y se borra su movimiento\n• Se quita el abono de Cuentas por Pagar\n• Se quita el pago de la Orden de Compra (el saldo vuelve a subir)`;
+    if (!mov) msj += `\n\n⚠️ NO encontré el movimiento de banco/caja de este pago. Si continúas, solo se anula en CxP/OC y NO se toca ninguna cuenta bancaria.`;
+    else if (mov.conciliado || mov.grupoConciliacion || mov.referenciaBancaria) msj += `\n\n⚠️ Ese movimiento aparece como conciliado con el banco. Revisa la conciliación después.`;
+    if (!confirm(msj)) return;
+
+    // 1) Banco / caja
+    if (mov) {
+        const r = _resolverCuentaMovimiento(mov.cuenta);
+        if (!r.ok) return alert(`No encontré la cuenta "${mov.etiquetaCuenta || mov.cuenta}". No se anuló nada.`);
+        r.cuentas[r.idx].saldo = (Number(r.cuentas[r.idx].saldo) || 0) + monto;
+        const tabla = r.tipo === 'efectivo' ? 'cuentasEfectivo' : 'cuentas-bancarias';
+        if (typeof StorageService.actualizarAtomo === 'function') {
+            StorageService.actualizarAtomo(tabla, r.idRegistro || r.cuentaRealId, { saldo: r.cuentas[r.idx].saldo });
+        } else {
+            StorageService.set(tabla, r.cuentas);
+        }
+        StorageService.setInmediato('movimientosCaja', movs.filter(m => m.id !== mov.id));
+        _borrarMovimientosCajaFirestoreProv([mov.id]);
+    }
+
+    // 2) Cuenta por pagar
+    if (iAb !== -1) {
+        cuenta.abonos.splice(iAb, 1);
+        cuenta.saldoPendiente = Math.round(((parseFloat(cuenta.saldoPendiente) || 0) + monto) * 100) / 100;
+        StorageService.set('cuentasPorPagar', cuentas);
+    }
+
+    // 3) Orden de compra
+    if (oc && iPagoOC !== -1) {
+        oc.pagos.splice(iPagoOC, 1);
+        oc.saldoPendiente = Math.round(((parseFloat(oc.saldoPendiente) || 0) + monto) * 100) / 100;
+        // Los abonos hechos desde la pantalla de OC también suben "anticipo_pagado"
+        if (pagoOC.idOperacion) oc.anticipo_pagado = Math.max(0, (parseFloat(oc.anticipo_pagado) || 0) - monto);
+        StorageService.set('ordenesCompra', ordenes);
+    }
+
+    if (window.AuditService?.log) {
+        window.AuditService.log({
+            accion: 'PAGO_PROVEEDOR_ANULADO', modulo: 'Compras', entidad: 'cuentasPorPagar', entidadId: idCuenta,
+            detalle: `Anulación de pago a proveedor ${cuenta.proveedor || ''}`.trim(), monto, severidad: 'riesgo',
+            datos: { fecha: fechaAbono, cuenta: pago.cuenta, movimientoBorrado: mov ? mov.id : null }
+        });
+    }
+
+    alert('✅ Pago anulado. El saldo de la cuenta de banco/caja y de la deuda quedó como antes del pago.');
+    document.querySelector('[data-modal="detalle-compra"]')?.remove();
+    if (typeof verDetalleCompra === 'function') verDetalleCompra(idCuenta);
+    if (typeof renderCuentasPorPagar === 'function') renderCuentasPorPagar();
+    if (typeof window.renderListaOrdenesCompra === 'function') window.renderListaOrdenesCompra();
+    if (typeof renderCuentasBancarias === 'function') renderCuentasBancarias();
+};
 
 function _agregarConsignacionesActivasDesdeArticulos({ compraId, proveedor, proveedorId = null, folioOrigen = '', fecha, articulos = [], cantidadCampo = 'cantidad', factorCosto = 1, origen = 'compra' }) {
     const factor = Number.isFinite(Number(factorCosto)) ? Math.max(0, Number(factorCosto)) : 1;
