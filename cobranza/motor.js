@@ -356,14 +356,16 @@
         const capitalContado = Math.max(0, importeContado(c) - enganche);
         const ventaEsNueva = folioEsConsecutivoNuevo(c.folio);
         const negociada = condicionNegociadaVigente(c);
-        const esPlan1Mes = meses === 1 && !(negociada && negociada.precioFijo);
-        const cupon = (aunEnPlazo && ventaEsNueva && meses !== 1 && !(negociada && negociada.sinCupon))
+        // 💵 Primer mes (30 días) de cualquier plazo = precio de contado; después, cupón. Ventas anteriores a cupones: su escalera.
+        const contadoPrimerMes = diasDesdeVenta <= 30 && meses > 1 && !ventaEraPreCupones(c.folio);
+        const esPlan1Mes = (meses === 1 || contadoPrimerMes) && !(negociada && negociada.precioFijo);
+        const cupon = (aunEnPlazo && ventaEsNueva && meses !== 1 && !esPlan1Mes && !(negociada && negociada.sinCupon))
             ? cuponTopadoParaPlazo(meses, capitalContado, c.periodicidad || 'semanal', totalFinanciado, cfg) : 0;
         const fechaLimite = new Date(fechaVenta.getTime() + Math.round(diasPlazo) * MS_DIA);
 
         return {
             folio: c.folio, saldoActual, mesesPlan: meses, diasDesdeVenta, diasRestantes, aunEnPlazo, semaforo,
-            ventaEsNueva, esPlan1Mes, negociada, totalFinanciado,
+            ventaEsNueva, esPlan1Mes, contadoPrimerMes: esPlan1Mes && meses > 1, diasContadoRestantes: Math.max(0, 30 - diasDesdeVenta), negociada, totalFinanciado,
             porcentajeCupon: totalFinanciado > 0 ? Math.round((cupon / totalFinanciado) * 1000) / 10 : 0,
             cuponSiLiquidaHoy: cupon, fechaLimite,
             mesesNuevoSiBrinca: meses < 6 ? meses + 1 : null
@@ -411,7 +413,8 @@
                 mensaje: 'Ya pasó su plazo pactado: se liquida con el saldo vigente, sin cupón.' };
         }
 
-        if (meses === 1 && !negPrecioFijo) {
+        const contadoPrimerMes = meses > 1 && diasDesdeVenta <= 30 && !ventaEraPreCupones(c.folio);
+        if ((meses === 1 || contadoPrimerMes) && !negPrecioFijo) {
             const montoContado = Math.max(0, capitalContado - pagado);
             const montoLiquidacion = Math.min(montoContado, saldoActual);
             return { ...base,
@@ -419,8 +422,8 @@
                 liquidaria: montoAbono >= montoLiquidacion - 0.01,
                 beneficio: 0, montoLiquidacion,
                 faltante: Math.max(0, montoLiquidacion - montoAbono),
-                tipo: 'contado_1_mes', porcentajeCupon: 0,
-                mensaje: `Plan de 1 mes: no genera cupón; se cobra el precio de contado real (${dinero(montoLiquidacion)}).` };
+                tipo: 'contado_1_mes', primerMes: contadoPrimerMes, porcentajeCupon: 0,
+                mensaje: `${contadoPrimerMes ? 'Primer mes' : 'Plan de 1 mes'}: no genera cupón; se cobra el precio de contado real (${dinero(montoLiquidacion)}).` };
         }
 
         // 📜 Venta anterior a cupones: rige la escalera (precio del plazo en el que va), sin cupón.

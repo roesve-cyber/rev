@@ -1075,7 +1075,7 @@ function bloqueVisor(r) {
       <div class="s">${P.aplica ? `Se cobra ${que}: <b>${dinero(ahorro)} menos</b> que su saldo (${dinero(P.saldoActual)}). Sin cupón.<br>Este precio rige hasta el <b>${M.fechaVisible(E.vigenteHasta)}</b>.${sig}` : `Ya está en el precio de su plazo: se liquida con el saldo vigente. Sin cupón.`}${E.origen === 'actual' ? '<br>⚠️ Esta cuenta no tiene escalera propia guardada; el monto se estimó con las tarifas actuales. Confírmalo con administración antes de prometerlo.' : ''}${r.moratorios > 0.01 ? `<br>Los moratorios (${dinero(r.moratorios)}) se cobran aparte.` : ''}</div></div>`;
   } else if (P.tipo === 'contado_1_mes') {
     adel = `<div class="visor-tarjeta v-verde"><div class="t">💸 Pago adelantado · liquidar hoy</div><div class="g">${dinero(P.montoLiquidacion)}</div>
-      <div class="s">Plan de 1 mes: se cobra el <b>precio de contado real</b>${P.aplica ? `, ${dinero(P.saldoActual - P.montoLiquidacion)} menos que el saldo` : ''}. No genera cupón.</div></div>`;
+      <div class="s">${P.primerMes ? 'Primer mes' : 'Plan de 1 mes'}: se cobra el <b>precio de contado real</b>${P.aplica ? `, ${dinero(P.saldoActual - P.montoLiquidacion)} menos que el saldo` : ''}. No genera cupón.</div></div>`;
   } else if (P.tipo === 'pronto_pago_flat') {
     adel = `<div class="visor-tarjeta v-gris"><div class="t">💸 Pago adelantado · liquidar hoy</div><div class="g">${dinero(P.montoLiquidacion)}</div>
       <div class="s">Dentro de su plazo, se liquida con el saldo vigente. Esta venta <b>no genera cupón</b> (es anterior al esquema de cupones).</div></div>`;
