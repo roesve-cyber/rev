@@ -10,7 +10,8 @@ window._estadoPago = window._estadoPago || {
     planIndex: null,
     plan: null,          // objeto completo del plan elegido
     apartadoFechaCompromiso: "",
-    apartadoCondiciones: ""
+    apartadoCondiciones: "",
+    condicionNegociada: null   // 🔒 solo admin: { sinCupon, precioFijo } -- precio negociado
 };
 var plazoSeleccionado = window.plazoSeleccionado ?? null;
 
@@ -505,7 +506,8 @@ function _ventaResetEstadoPago() {
         planIndex: null,
         plan: null,
         apartadoFechaCompromiso: _fechaInputDesdeHoy(30),
-        apartadoCondiciones: _condicionesApartadoDefault()
+        apartadoCondiciones: _condicionesApartadoDefault(),
+        condicionNegociada: null
     };
     plazoSeleccionado = null;
     window._ventaSesionPagoActiva = true;
@@ -1578,6 +1580,7 @@ function actualizarInterfazPago() {
                 <strong style="font-size:16px;color:#7c3aed;white-space:nowrap;">${dinero(plan.abono)}${textoPeriodicidad}</strong>
             </label>`;
         });
+        html += _ventaCondNegociadaHtml(planes[plazoSeleccionado]?.meses);
     }
 
     resultados.innerHTML = html;
@@ -1609,6 +1612,40 @@ function actualizarInterfazPago() {
     window._estadoPago.apartadoCondiciones = document.getElementById("condicionesApartado")?.value || window._estadoPago.apartadoCondiciones || "";
 }
 
+// 🔒 PRECIO NEGOCIADO (dic 2026, decisión de Roberto): cuando el dueño negocia un
+// precio a un plazo sacrificando margen, el ADMIN puede marcar la venta para que
+// no dé cupón y/o no baje el precio por pago anticipado. Solo se muestra y solo
+// se guarda si quien captura es admin; solo aplica a crédito. Aquí solo se guardan
+// las banderas -- el plazo (meses) se agrega al crear la cuenta, porque la marca
+// rige únicamente mientras la cuenta siga en ese plazo (ver
+// _cxcCondicionNegociadaVigente en cxc.js).
+function _ventaSetCondNegociada() {
+    window._estadoPago = window._estadoPago || {};
+    if (!_esAdmin()) { window._estadoPago.condicionNegociada = null; return; }
+    const sinCupon = !!document.getElementById('chkNegSinCupon')?.checked;
+    const precioFijo = !!document.getElementById('chkNegPrecioFijo')?.checked;
+    window._estadoPago.condicionNegociada = (sinCupon || precioFijo) ? { sinCupon, precioFijo } : null;
+}
+window._ventaSetCondNegociada = _ventaSetCondNegociada;
+
+function _ventaCondNegociadaHtml(mesesPlan) {
+    if (!_esAdmin()) return '';
+    const n = window._estadoPago?.condicionNegociada || {};
+    return `
+        <div style="margin-top:12px;background:#fff7ed;border:1px solid #fdba74;border-radius:12px;padding:12px;">
+            <div style="font-size:11px;font-weight:800;color:#9a3412;text-transform:uppercase;letter-spacing:.05em;">🔒 Precio negociado (solo admin)</div>
+            <label style="display:flex;gap:10px;align-items:flex-start;margin-top:10px;cursor:pointer;">
+                <input type="checkbox" id="chkNegSinCupon" ${n.sinCupon ? 'checked' : ''} onchange="_ventaSetCondNegociada()" style="width:20px;height:20px;flex-shrink:0;margin-top:1px;">
+                <span style="font-size:13px;color:#0f172a;"><b>Sin cupón de pronto pago</b></span>
+            </label>
+            <label style="display:flex;gap:10px;align-items:flex-start;margin-top:10px;cursor:pointer;">
+                <input type="checkbox" id="chkNegPrecioFijo" ${n.precioFijo ? 'checked' : ''} onchange="_ventaSetCondNegociada()" style="width:20px;height:20px;flex-shrink:0;margin-top:1px;">
+                <span style="font-size:13px;color:#0f172a;"><b>Sin precio menor por pago anticipado</b><br><small style="color:#64748b;">Liquidar antes no baja el monto (ni contado ni escalera).</small></span>
+            </label>
+            <div style="font-size:11px;color:#9a3412;margin-top:8px;">Rige solo en el plazo elegido${mesesPlan ? ` (${mesesPlan} meses)` : ''}. Si la cuenta pasa a un plazo mayor, aplican las tasas normales.</div>
+        </div>`;
+}
+
 // 🎟️ Ventana emergente al elegir plazo: le recuerda al vendedor la regla
 // vigente de cupón por pago anticipado. Reemplazó la escalera mes-a-mes en
 // agosto 2026 (decisión de Roberto tras su análisis de margen con el
@@ -1628,6 +1665,10 @@ function actualizarInterfazPago() {
 function _mostrarPopupBeneficioPlan(planes, index, capitalContado, periodicidad) {
     const planElegido = planes[index];
     if (!planElegido) return;
+
+    // 🔒 Precio negociado: si el admin ya marcó la venta, no se le promete al cliente lo que no va a recibir.
+    const _neg = (typeof _esAdmin === 'function' && _esAdmin()) ? window._estadoPago?.condicionNegociada : null;
+    if (_neg && ((planElegido.meses === 1 && _neg.precioFijo) || (planElegido.meses !== 1 && _neg.sinCupon))) return;
 
     document.getElementById('popupBeneficioPlan')?.remove();
     const overlay = document.createElement('div');
@@ -2711,7 +2752,12 @@ function procesarVentaFinal(metodoPago, totalContado, enganche, saldoAFinanciar,
         // 🎟️ Cupón de saldo a favor aplicado en la captura (si lo hay). Se
         // CONSUME hasta que la venta se ejecuta de verdad (ejecutarVentaAutorizadaReal),
         // no aquí, para no gastar el cupón de una venta que termine cancelada.
-        cuponAplicado: window._estadoPago?.cuponAplicado || null
+        cuponAplicado: window._estadoPago?.cuponAplicado || null,
+        // 🔒 Precio negociado (solo admin y solo crédito): se arrastra por la Bóveda hasta crear la cuenta.
+        condicionNegociada: (metodoPago === "credito" && _esAdmin() && window._estadoPago?.condicionNegociada
+            && (window._estadoPago.condicionNegociada.sinCupon || window._estadoPago.condicionNegociada.precioFijo))
+            ? { sinCupon: !!window._estadoPago.condicionNegociada.sinCupon, precioFijo: !!window._estadoPago.condicionNegociada.precioFijo }
+            : null
     };
 
     // 2. Empaquetar todo en la Bóveda de Cuarentena
@@ -3138,7 +3184,17 @@ window.ejecutarVentaAutorizadaReal = async function(metodoPago, totalContado, en
         const planCreditoFinal = { ...planElegido, total: saldoCreditoPagares, pagos: totalPagos };
         let saldosPorMes = CalculatorService.calcularCreditoConPeriodicidad ? CalculatorService.calcularCreditoConPeriodicidad((totalMercanciaCredito - enganche), datosVentaP.periodicidad).map(p => ({ meses: p.meses, total: p.total })) : [];
         const observacionCarteraInicial = String(datosVentaP.observacionCartera || window._estadoPago?.observacionCartera || "").trim();
-        cuentasPorCobrar.push({ folio: folioVenta, nombre: datosVentaP.cliente.nombre, clienteId: datosVentaP.cliente.id, direccion: datosVentaP.cliente.direccion || "", telefono: datosVentaP.cliente.telefono || "", fechaVenta: fechaVentaIso, totalContadoOriginal: totalMercanciaCredito, engancheRecibido: enganche, saldoActual: saldoCreditoPagares, saldoOriginal: saldoCreditoPagares, metodo: metodoPago, plan: planCreditoFinal, estado: "Pendiente", abonos: [], articulos: datosVentaP.articulos, totalMercancia: totalMercanciaCredito, periodicidad: datosVentaP.periodicidad, vendedorId: window._vendedorSeleccionado?.id || null, vendedorNombre: window._vendedorSeleccionado?.nombre || null, saldosPorMes, origenApartadoFolio: datosVentaP.origenApartadoFolio || null, engancheOrigenApartado: datosVentaP.origenApartadoFolio ? enganche : 0, observacionCartera: observacionCarteraInicial, observacionCarteraFecha: observacionCarteraInicial ? fechaVentaIso : null, observacionCarteraUsuario: observacionCarteraInicial ? (window.usuarioActivo?.nombre || window._usuarioActual?.nombre || "") : "" });
+        // 🔒 Precio negociado "sin precio menor": en la escalera guardada de la cuenta, los plazos hasta el negociado
+        // valen lo mismo que el negociado (nunca un importe menor).
+        if (datosVentaP.condicionNegociada?.precioFijo && Array.isArray(saldosPorMes)) {
+            saldosPorMes = saldosPorMes.map(x => Number(x.meses) <= Number(planElegido.meses) ? { ...x, total: Number(planCreditoFinal.total) } : x);
+        }
+        // 🔒 Precio negociado: se guarda junto con el plazo en el que se negoció (la marca solo rige en ese plazo).
+        const _cnv = datosVentaP.condicionNegociada;
+        const condNegociada = (_cnv && (_cnv.sinCupon || _cnv.precioFijo))
+            ? { sinCupon: !!_cnv.sinCupon, precioFijo: !!_cnv.precioFijo, meses: Number(planElegido.meses || 0), fecha: fechaVentaIso, autorizadoPor: window.usuarioActivo?.nombre || window._usuarioActual?.nombre || "" }
+            : null;
+        cuentasPorCobrar.push({ folio: folioVenta, nombre: datosVentaP.cliente.nombre, clienteId: datosVentaP.cliente.id, direccion: datosVentaP.cliente.direccion || "", telefono: datosVentaP.cliente.telefono || "", fechaVenta: fechaVentaIso, totalContadoOriginal: totalMercanciaCredito, engancheRecibido: enganche, saldoActual: saldoCreditoPagares, saldoOriginal: saldoCreditoPagares, metodo: metodoPago, plan: planCreditoFinal, estado: "Pendiente", abonos: [], articulos: datosVentaP.articulos, totalMercancia: totalMercanciaCredito, periodicidad: datosVentaP.periodicidad, vendedorId: window._vendedorSeleccionado?.id || null, vendedorNombre: window._vendedorSeleccionado?.nombre || null, saldosPorMes, ...(condNegociada ? { condicionNegociada: condNegociada } : {}), origenApartadoFolio: datosVentaP.origenApartadoFolio || null, engancheOrigenApartado: datosVentaP.origenApartadoFolio ? enganche : 0, observacionCartera: observacionCarteraInicial, observacionCarteraFecha: observacionCarteraInicial ? fechaVentaIso : null, observacionCarteraUsuario: observacionCarteraInicial ? (window.usuarioActivo?.nombre || window._usuarioActual?.nombre || "") : "" });
         if (observacionCarteraInicial && typeof window.CxcNotas?.agregarComentario === "function") {
             window.CxcNotas.agregarComentario(folioVenta, `Observación registrada al crear la venta a crédito: ${observacionCarteraInicial}`, { clienteId: datosVentaP.cliente.id });
         }
@@ -3519,11 +3575,16 @@ function generarTicketMediaHoja(datosVenta) {
             ? CalculatorService.calcularCreditoConPeriodicidad(saldoParaPlanes, periodicidad)
             : CalculatorService.calcularCredito(saldoParaPlanes);
 
+        // 🔒 Precio negociado "sin precio menor": liquidar a un plazo menor cuesta lo mismo que el negociado.
+        const _negTabla = datosVenta.condicionNegociada;
+        const _mesesNeg = Number(datosVenta.plan?.meses || 0);
+        const _totalNeg = Number(datosVenta.plan?.total || 0);
         todosLosPlanes.forEach(p => {
+            const totalFila = (_negTabla && _negTabla.precioFijo && _totalNeg > 0 && Number(p.meses) <= _mesesNeg) ? _totalNeg : p.total;
             planesHTML += `
                 <div style="display:flex; justify-content:space-between; border-bottom:1px dotted #ccc; padding:4px 0;">
                     <span style="font-size:10px;">${p.meses} Meses ${p.pagos || ''} pagos:</span>
-                    <strong style="font-size:11px;">${dinero(p.total)}</strong>
+                    <strong style="font-size:11px;">${dinero(totalFila)}</strong>
                 </div>`;
         });
 
@@ -3534,7 +3595,13 @@ function generarTicketMediaHoja(datosVenta) {
         // si ese módulo no cargó por cualquier razón, se muestra el texto
         // sin el monto estimado en vez de romper la impresión del ticket.
         const mesesPlanElegido = Number(datosVenta.plan?.meses || 0);
-        if (mesesPlanElegido === 1) {
+        // 🔒 Precio negociado: el ticket no promete cupón/precio de contado que no aplica.
+        const negT = datosVenta.condicionNegociada || null;
+        const negSinPrecioMenor = !!(negT && mesesPlanElegido === 1 && negT.precioFijo);
+        const negSinCupon = !!(negT && mesesPlanElegido > 1 && negT.sinCupon);
+        if (negSinPrecioMenor || negSinCupon) {
+            cuponAvisoHTML = ''; // el cliente no ve ninguna mención (decisión de Roberto)
+        } else if (mesesPlanElegido === 1) {
             cuponAvisoHTML = `
                 <div style="background:#ecfdf5; border:1px solid #a7f3d0; border-radius:6px; padding:8px; margin:8px 0; font-size:10px; color:#065f46;">
                     💵 <b>Plan de 1 mes:</b> si liquida su cuenta dentro del plazo pactado, se le respeta el precio de contado real de la mercancía (sin el interés de este plan) -- no genera cupón.

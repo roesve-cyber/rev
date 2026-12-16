@@ -30,6 +30,29 @@ function _cxcFolioEsConsecutivoNuevo(folio) {
     return /^VTA-\d{5}$/.test(String(folio || ''));
 }
 
+// 🔒 CONDICIÓN NEGOCIADA (dic 2026, decisión de Roberto): cuando como dueño
+// negocia un precio a un plazo específico (ej. 2 meses) está sacrificando
+// margen, así que el admin puede marcar esa venta para que NO dé beneficios
+// por pronto pago. La marca vive en la cuenta (`cuenta.condicionNegociada`):
+//   · sinCupon   -> no se promete ni se emite cupón de pronto pago.
+//   · precioFijo -> liquidar antes NO baja el precio: ni el precio de contado
+//                   del plan de 1 mes, ni la escalera de ventas anteriores a
+//                   cupones. Se liquida con el saldo vigente.
+//   · meses      -> plazo en el que se negoció. La marca SOLO rige mientras la
+//                   cuenta siga en ese plazo: si el plazo cambia (salto de
+//                   plazo, reestructura/ampliar plazo), la cuenta ya está en
+//                   otra tarifa y vuelve a regir la regla normal.
+// Devuelve null si no hay marca o ya no está vigente; si no, { sinCupon, precioFijo, meses }.
+function _cxcCondicionNegociadaVigente(cuenta) {
+    const n = cuenta && cuenta.condicionNegociada;
+    if (!n || (!n.sinCupon && !n.precioFijo)) return null;
+    const mesesActual = Number(cuenta?.plan?.meses || cuenta?.plazoMeses || cuenta?.meses || 0);
+    const mesesNegociado = Number(n.meses || 0);
+    if (mesesNegociado > 0 && mesesActual !== mesesNegociado) return null;
+    return { sinCupon: !!n.sinCupon, precioFijo: !!n.precioFijo, meses: mesesNegociado || mesesActual };
+}
+window._cxcCondicionNegociadaVigente = _cxcCondicionNegociadaVigente;
+
 // Venta de la era previa a cupones (folio con timestamp "V-AAAAMMDD-..."). No genera cupon; en su lugar
 // rige la ESCALERA de pago adelantado (ver _cxcPrecioEscaleraVigente). Los folios de emergencia (-TMP-)
 // tampoco generan cupon, pero NO son de la era vieja, por eso no entran.
@@ -230,13 +253,15 @@ function _cxcEstadoPlazoCuenta(cuenta) {
     const ventaEsNueva = _cxcFolioEsConsecutivoNuevo(cuenta.folio);
     // 🛡️ EXCEPCIÓN plan de 1 mes: no genera cupón (ver _cxcEvaluarPoliticaPagoAnticipado,
     // tipo 'contado_1_mes') -- se le respeta precio de contado en su lugar.
-    const esPlan1Mes = mesesPlan === 1;
+    // 🔒 Condición negociada: sin cupón y/o sin precio menor por pago anticipado.
+    const negociada = _cxcCondicionNegociadaVigente(cuenta);
+    const esPlan1Mes = mesesPlan === 1 && !(negociada && negociada.precioFijo);
     // 🛡️ Corregido: antes esto aplicaba un % (mal calculado) sobre
     // totalFinanciado directo. Ahora usa _cxcCalcularCuponPronto, el MISMO
     // motor que usa la emisión real -- corre la fórmula de venta dos veces
     // (tasa normal vs tasa base para cupón) y saca la diferencia en pesos.
     const periodicidadCuenta = cuenta.periodicidad || 'semanal';
-    const montoCuponCalculado = (aunEnPlazo && ventaEsNueva && !esPlan1Mes)
+    const montoCuponCalculado = (aunEnPlazo && ventaEsNueva && mesesPlan !== 1 && !(negociada && negociada.sinCupon))
         ? _cxcCuponTopadoParaPlazo(mesesPlan, capitalContado, periodicidadCuenta, totalFinanciado)
         : 0;
     const porcentajeCupon = totalFinanciado > 0 ? Math.round((montoCuponCalculado / totalFinanciado) * 1000) / 10 : 0;
@@ -247,6 +272,7 @@ function _cxcEstadoPlazoCuenta(cuenta) {
         clienteNombre: (typeof _cxcNombreClienteVigente === 'function') ? _cxcNombreClienteVigente(cuenta) : (cuenta.nombreCliente || cuenta.cliente?.nombre || 'Cliente'),
         clienteId: cuenta.clienteId || cuenta.cliente?.id || null,
         saldoActual, mesesPlan, diasDesdeVenta, diasRestantes, aunEnPlazo, semaforo, ventaEsNueva, esPlan1Mes,
+        negociada,
         totalFinanciado, porcentajeCupon, cuponSiLiquidaHoy,
         mesesNuevoSiBrinca: mesesPlan < 6 ? mesesPlan + 1 : null
     };
@@ -801,6 +827,10 @@ function _cxcEvaluarPoliticaPagoAnticipado(folio, montoAbono = 0) {
     const diasPlazoOriginal = mesesPlanOriginal > 0 ? mesesPlanOriginal * 30.44 : Infinity;
     const aunEnPlazo = diasDesdeVenta < diasPlazoOriginal;
     const liquidaria = base.montoAbono >= saldoActual - 0.01;
+    // 🔒 Condición negociada (ver _cxcCondicionNegociadaVigente).
+    const negociada = _cxcCondicionNegociadaVigente(cuenta);
+    const negPrecioFijo = !!(negociada && negociada.precioFijo);
+    const negSinCupon = !!(negociada && negociada.sinCupon);
 
     if (!aunEnPlazo) {
         return {
@@ -817,7 +847,7 @@ function _cxcEvaluarPoliticaPagoAnticipado(folio, montoAbono = 0) {
     // comprometió). En vez de cupón, se le cobra el precio de CONTADO REAL
     // (capitalContado, SIN el interés del plan de 1 mes) -- un monto MENOR
     // al total nominal de ese plan.
-    if (mesesPlanOriginal === 1) {
+    if (mesesPlanOriginal === 1 && !negPrecioFijo) {
         const montoContado = Math.max(0, capitalContado - totalPagado);
         const montoLiquidacion = Math.min(montoContado, saldoActual); // nunca mas caro que el saldo nominal
         const liquidariaContado = base.montoAbono >= montoLiquidacion - 0.01;
@@ -835,7 +865,7 @@ function _cxcEvaluarPoliticaPagoAnticipado(folio, montoAbono = 0) {
     }
 
     // 📜 Venta anterior a cupones: rige la ESCALERA (precio del plazo en el que va), sin cupón.
-    if (_cxcVentaEraPreCupones(cuenta.folio)) {
+    if (_cxcVentaEraPreCupones(cuenta.folio) && !negPrecioFijo) {
         const esc = _cxcPrecioEscaleraVigente(cuenta, {
             saldoActual, totalPagado, capitalContado, diasDesdeVenta, mesesPlan: mesesPlanOriginal, periodicidad, fechaVenta: fechaVentaDate
         });
@@ -861,8 +891,28 @@ function _cxcEvaluarPoliticaPagoAnticipado(folio, montoAbono = 0) {
     // 🎟️ Topado contra los demás plazos disponibles para este mismo capital y
     // periodicidad (ver _cxcCuponTopadoParaPlazo) -- así lo que se emite de
     // verdad nunca le da más a un plazo corto que a uno largo.
-    const beneficio = _cxcCuponTopadoParaPlazo(mesesPlanOriginal, capitalContado, periodicidad, totalFinanciado);
+    // 🔒 El plan de 1 mes nunca da cupón; una venta negociada "sin cupón" tampoco.
+    // (y una venta anterior a cupones marcada "precio fijo" tampoco: no emite cupón de todos modos)
+    const beneficio = (negSinCupon || mesesPlanOriginal === 1 || (negPrecioFijo && _cxcVentaEraPreCupones(cuenta.folio)))
+        ? 0
+        : _cxcCuponTopadoParaPlazo(mesesPlanOriginal, capitalContado, periodicidad, totalFinanciado);
     const porcentajeCupon = totalFinanciado > 0 ? Math.round((beneficio / totalFinanciado) * 1000) / 10 : 0;
+
+    if (negociada && beneficio <= 0.01) {
+        const quita = [negSinCupon ? 'sin cupón de pronto pago' : '', negPrecioFijo ? 'sin precio menor por pago anticipado' : ''].filter(Boolean).join(' y ');
+        return {
+            ...base,
+            aplica: false,
+            liquidaria,
+            beneficio: 0,
+            montoLiquidacion: saldoActual,
+            faltante: Math.max(0, saldoActual - base.montoAbono),
+            tipo: 'negociada',
+            porcentajeCupon: 0,
+            negociada,
+            mensaje: `Precio negociado (${quita}): se liquida con el saldo vigente ${_cxcDinero(saldoActual)}.`
+        };
+    }
 
     return {
         ...base,
@@ -1227,7 +1277,7 @@ function renderCarteraDelDia() {
                         </div>
                         <div style="text-align:right;">
                             <div style="font-weight:900;color:${coloresPorSemaforo[f.semaforo]};">${f.diasRestantes} dia(s)</div>
-                            ${f.esPlan1Mes ? `<div style="font-size:10.5px;color:#166534;">💵 contado, sin cupón</div>` : (f.ventaEsNueva ? `<div style="font-size:11px;color:#7e22ce;">🎟️ ${_cxcDinero(f.cuponSiLiquidaHoy)}</div>` : `<div style="font-size:10.5px;color:#94a3b8;">venta vigente, sin cupón</div>`)}
+                            ${f.esPlan1Mes ? `<div style="font-size:10.5px;color:#166534;">💵 contado, sin cupón</div>` : ((f.negociada && !(f.cuponSiLiquidaHoy > 0.01)) ? `<div style="font-size:10.5px;color:#9a3412;">🔒 precio negociado, sin cupón</div>` : f.ventaEsNueva ? `<div style="font-size:11px;color:#7e22ce;">🎟️ ${_cxcDinero(f.cuponSiLiquidaHoy)}</div>` : `<div style="font-size:10.5px;color:#94a3b8;">venta vigente, sin cupón</div>`)}
                         </div>
                     </div>
                 </div>
@@ -2037,6 +2087,8 @@ function _cxcGuiaAbonoVisorHTML(folio) {
         } else if (P.tipo === 'contado_1_mes') {
             t = 'verde';
             cuerpo = `Plan de 1 mes: se cobra el <b>precio de contado real</b>${P.aplica ? `, ${d(P.saldoActual - P.montoLiquidacion)} menos que el saldo` : ''}. No genera cupón.${morTxt}`;
+        } else if (P.tipo === 'negociada') {
+            cuerpo = `Precio negociado: se liquida con el saldo vigente, sin descuento por pago anticipado${P.negociada?.sinCupon ? ' y <b>sin cupón</b>' : ''}.${morTxt}`;
         } else if (P.tipo === 'pronto_pago_flat') {
             cuerpo = `Dentro de su plazo, se liquida con el saldo vigente. Esta venta <b>no genera cupón</b>.${morTxt}`;
         } else {
@@ -2063,8 +2115,97 @@ function _cxcGuiaAbonoVisorHTML(folio) {
     } else if (G.meses >= 6 && P.saldoActual > 0.01) {
         partes.push(tarjeta('gris', '📈 Incremento de plazo', '', 'Ya está en el plazo máximo (6 meses): no tiene otro escalón.'));
     }
+    // 🔒 Condición negociada: solo la ve y la edita el administrador.
+    if (_cxcPuedeGestionarIncobrables() && G.cuenta) {
+        const neg = G.cuenta.condicionNegociada || null;
+        const vigente = _cxcCondicionNegociadaVigente(G.cuenta);
+        const resumen = !neg ? 'Sin condición negociada: aplica la regla normal de cupón y pronto pago.'
+            : [neg.sinCupon ? 'sin cupón' : '', neg.precioFijo ? 'sin precio menor por pago anticipado' : ''].filter(Boolean).join(' + ')
+              + ` (negociada a ${_cxcMesesTxt(neg.meses)})${vigente ? '' : ' — ya NO vigente: la cuenta cambió de plazo'}`;
+        partes.push(tarjeta(neg && vigente ? 'amarillo' : 'gris', '🔒 Precio negociado (admin)', '', _cxcEscHTML(resumen),
+            `<button type="button" onclick="_cxcEditarCondicionNegociada('${_cxcEscHTML(folio)}')" style="margin-top:8px;padding:8px 12px;border-radius:7px;border:1px solid #9a3412;background:white;color:#9a3412;font-weight:800;font-size:12.5px;cursor:pointer;">Editar condición</button>`));
+    }
     return partes.join('');
 }
+
+// 🔒 Editor (solo admin) de la condición negociada de una cuenta YA creada.
+// Sirve para ventas hechas antes de existir la marca, o para quitarla/cambiarla.
+// Escribe con transacción sobre el registro individual (lectura fresca), igual
+// que reestructura-plazo.js, y deja rastro en la bitácora.
+window._cxcEditarCondicionNegociada = function(folio) {
+    if (!_cxcPuedeGestionarIncobrables()) {
+        return alert('Acceso restringido. Solo el administrador puede editar la condición negociada.');
+    }
+    const cuenta = StorageService.get('cuentasPorCobrar', []).find(c => c.folio === folio);
+    if (!cuenta) return alert('No se encontró la cuenta.');
+    const mesesPlan = Number(cuenta?.plan?.meses || cuenta?.plazoMeses || cuenta?.meses || 0);
+    const actual = cuenta.condicionNegociada || {};
+
+    document.getElementById('modalCondNegociada')?.remove();
+    const ov = document.createElement('div');
+    ov.id = 'modalCondNegociada';
+    ov.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,.6);z-index:10000;display:flex;align-items:center;justify-content:center;padding:16px;';
+    ov.innerHTML = `
+        <div style="background:white;border-radius:16px;max-width:430px;width:100%;padding:20px;max-height:88vh;overflow-y:auto;">
+            <h3 style="margin:0 0 4px;font-size:16px;">🔒 Precio negociado</h3>
+            <p style="margin:0 0 12px;font-size:12px;color:#64748b;">${_cxcEscHTML(_cxcNombreClienteVigente(cuenta))} · folio ${_cxcEscHTML(folio)} · plazo actual ${_cxcMesesTxt(mesesPlan)}</p>
+            <label style="display:flex;gap:10px;align-items:flex-start;padding:10px;border:1px solid #e2e8f0;border-radius:10px;margin-bottom:8px;cursor:pointer;">
+                <input type="checkbox" id="chkCondSinCupon" ${actual.sinCupon ? 'checked' : ''} style="width:20px;height:20px;margin-top:2px;">
+                <span><b>Sin cupón de pronto pago</b><br><small style="color:#64748b;">No se promete ni se emite cupón al liquidar.</small></span>
+            </label>
+            <label style="display:flex;gap:10px;align-items:flex-start;padding:10px;border:1px solid #e2e8f0;border-radius:10px;margin-bottom:8px;cursor:pointer;">
+                <input type="checkbox" id="chkCondPrecioFijo" ${actual.precioFijo ? 'checked' : ''} style="width:20px;height:20px;margin-top:2px;">
+                <span><b>Sin precio menor por pago anticipado</b><br><small style="color:#64748b;">Liquidar antes no baja el monto: ni precio de contado (plan de 1 mes) ni escalera.</small></span>
+            </label>
+            <p style="margin:8px 0 0;font-size:11px;color:#64748b;">Rige solo mientras la cuenta siga en ${_cxcMesesTxt(mesesPlan)}. Si pasa a un plazo mayor, aplican las tasas y reglas normales.</p>
+            <div style="display:flex;gap:8px;margin-top:14px;">
+                <button type="button" onclick="document.getElementById('modalCondNegociada')?.remove()" style="flex:1;padding:11px;background:#e2e8f0;color:#0f172a;border:none;border-radius:10px;font-weight:bold;cursor:pointer;">Cancelar</button>
+                <button type="button" id="btnGuardarCondNeg" style="flex:1;padding:11px;background:#9a3412;color:white;border:none;border-radius:10px;font-weight:bold;cursor:pointer;">Guardar</button>
+            </div>
+        </div>`;
+    document.body.appendChild(ov);
+
+    document.getElementById('btnGuardarCondNeg').onclick = async function() {
+        const sinCupon = !!document.getElementById('chkCondSinCupon')?.checked;
+        const precioFijo = !!document.getElementById('chkCondPrecioFijo')?.checked;
+        this.disabled = true;
+        const sesion = _cxcSesionActual() || {};
+        const quien = sesion.nombre || sesion.usuario || window.usuarioActivo?.nombre || 'admin';
+        try {
+            const res = await StorageService.transaccionRegistros(
+                [{ tabla: 'cuentasPorCobrar', clave: folio }],
+                (frescos) => {
+                    const fresca = frescos[`cuentasPorCobrar:${folio}`];
+                    if (!fresca) return null;
+                    const mesesFresco = Number(fresca?.plan?.meses || fresca?.plazoMeses || fresca?.meses || 0);
+                    const nueva = { ...fresca };
+                    if (sinCupon || precioFijo) {
+                        nueva.condicionNegociada = {
+                            sinCupon, precioFijo, meses: mesesFresco,
+                            fecha: new Date().toISOString(), autorizadoPor: quien
+                        };
+                    } else {
+                        delete nueva.condicionNegociada;
+                    }
+                    return { escrituras: [{ tabla: 'cuentasPorCobrar', clave: folio, data: nueva }], resultado: { ok: true } };
+                }
+            );
+            if (!res || !res.ok) throw new Error('No se pudo guardar (cuenta no encontrada o cambio simultáneo).');
+            if (window.AuditService?.log) window.AuditService.log({
+                accion: 'CONDICION_NEGOCIADA', modulo: 'CxC', entidad: 'cuenta', entidadId: folio,
+                detalle: `Condición negociada de ${folio}: ${sinCupon ? 'sin cupón' : 'con cupón'}, ${precioFijo ? 'sin precio menor por pago anticipado' : 'precio anticipado normal'}`,
+                severidad: 'info', datos: { sinCupon, precioFijo, meses: mesesPlan }
+            });
+            document.getElementById('modalCondNegociada')?.remove();
+            alert('Condición guardada.');
+            if (typeof renderAbonosDirectos === 'function') { try { renderAbonosDirectos(); } catch (e) {} }
+        } catch (e) {
+            console.error('Condición negociada:', e);
+            alert('No se pudo guardar: ' + (e.message || e));
+            this.disabled = false;
+        }
+    };
+};
 
 // Estado dinámico: qué pasa con el monto que el vendedor va tecleando.
 function _cxcGuiaAbonoEstadoHTML(folio, monto) {

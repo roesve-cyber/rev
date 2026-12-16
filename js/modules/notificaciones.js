@@ -91,7 +91,9 @@ function recopilarNotificaciones() {
             : '';
         const fraseCupon = estado.esPlan1Mes
             ? `le quedan ${estado.diasRestantes} dia(s) para liquidar a precio de contado (plan de 1 mes, sin cupón)`
-            : (estado.ventaEsNueva
+            : ((estado.negociada && !(estado.cuponSiLiquidaHoy > 0.01))
+                ? `le quedan ${estado.diasRestantes} dia(s) para liquidar dentro de plazo (precio negociado, sin cupón)`
+                : estado.ventaEsNueva
                 ? `le quedan ${estado.diasRestantes} dia(s) para liquidar y ganar su cupón`
                 : `le quedan ${estado.diasRestantes} dia(s) para liquidar dentro de plazo`);
         notifs.push({

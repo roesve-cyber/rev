@@ -199,7 +199,9 @@
             if (pol && pol.tipo === 'contado_1_mes') out.mensaje = 'Plan de 1 mes: se cobra el precio de contado real; no genera cupón.';
             else if (!a.enPlazo) out.mensaje = 'Ya pasó su plazo pactado: se liquida con el saldo vigente y sin cupón.';
             if (pol && pol.aplica && Number(pol.beneficio) > 0.01) out.cupon = { monto: Number(pol.beneficio), pct: pol.porcentajeCupon };
-            if (pol && pol.tipo !== 'contado_1_mes' && a.enPlazo) {
+            if (pol && pol.tipo === 'negociada' && a.enPlazo) {
+                out.mensaje = 'Precio negociado: liquidar antes no baja el monto, paga el saldo completo' + (pol.negociada && pol.negociada.sinCupon ? ' y no recibe cupón.' : '.');
+            } else if (pol && pol.tipo !== 'contado_1_mes' && a.enPlazo) {
                 out.mensaje = out.cupon
                     ? 'Con la regla de cupones, liquidar antes no baja el monto: paga el saldo completo y recibe un cupón.'
                     : 'Con la regla de cupones, liquidar antes no baja el monto: paga el saldo completo. Este plan no genera cupón.';
