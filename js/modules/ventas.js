@@ -115,6 +115,32 @@ function _condicionesApartadoDefault() {
     ].join("\n");
 }
 
+// 💼 COMISIÓN DEL VENDEDOR NO BAJA POR NEGOCIACIÓN (dic 2026, decisión de Roberto): aunque el admin
+// baje el precio de un artículo en el carrito, la comisión se calcula como el sistema la calculaba
+// antes de esa modificación. Devuelve los totales que se usan SOLO para comisión:
+//   · totalContado: suma con el precio original (nunca menor al cobrado; si el admin SUBIÓ el precio, se respeta el nuevo).
+//   · totalVenta: en crédito, enganche + total del MISMO plazo recalculado sobre el capital original
+//     (solo si hubo ajuste; si no, null y se usa el que ya venía).
+function _ventaTotalesParaComision(articulos, totalContado, metodoPago, enganche, plan, periodicidad) {
+    const lista = Array.isArray(articulos) ? articulos : [];
+    const ajuste = lista.reduce((sum, a) => {
+        const orig = Number(a.precioOriginal || 0), act = Number(a.precioContado || 0);
+        return orig > act + 0.001 ? sum + (orig - act) * Number(a.cantidad || 1) : sum;
+    }, 0);
+    const totalContadoCom = Number(totalContado || 0) + ajuste;
+    let totalVenta = null;
+    if (ajuste > 0.001) {
+        totalVenta = totalContadoCom;
+        if (metodoPago === 'credito' && plan?.meses && typeof CalculatorService !== 'undefined' && CalculatorService.calcularCreditoConPeriodicidad) {
+            const eng = Number(enganche || 0);
+            const pl = CalculatorService.calcularCreditoConPeriodicidad(Math.max(0, totalContadoCom - eng), periodicidad || 'semanal')
+                .find(x => Number(x.meses) === Number(plan.meses));
+            totalVenta = pl ? eng + Number(pl.total) : null;
+        }
+    }
+    return { totalContado: totalContadoCom, totalVenta, ajuste };
+}
+
 function _ventaArticuloPlano(item = {}) {
     return {
         id: item.id ?? item.productoId ?? null,
@@ -123,6 +149,9 @@ function _ventaArticuloPlano(item = {}) {
         cantidad: Number(item.cantidad || 1),
         precio: Number(item.precio || item.precioContado || 0),
         precioContado: Number(item.precioContado || item.precio || 0),
+        // 💼 Precio con el que entró al carrito, antes de que el admin lo bajara (ver cambiarPrecioCarrito):
+        // la comisión del vendedor se calcula sobre este, no sobre el precio negociado.
+        ...(Number(item.precioOriginal) > 0 ? { precioOriginal: Number(item.precioOriginal) } : {}),
         colorElegido: item.colorElegido || "",
         ubicacionElegida: item.ubicacionElegida || "",
         salidaOperativaAplicada: item.salidaOperativaAplicada === true,
@@ -993,6 +1022,9 @@ function cambiarPrecioCarrito(index, nuevoPrecio) {
     }
     nuevoPrecio = parseFloat(nuevoPrecio);
     if (isNaN(nuevoPrecio) || nuevoPrecio <= 0) return;
+    // 💼 Se guarda el precio original (solo la primera vez) para que la comisión del vendedor
+    // no baje cuando el admin negocia un precio menor.
+    if (!(Number(carrito[index].precioOriginal) > 0)) carrito[index].precioOriginal = Number(carrito[index].precioContado || 0);
     carrito[index].precioContado = nuevoPrecio;
     StorageService.set("carrito", carrito);
     _carritoTrasCambio();
@@ -2872,9 +2904,12 @@ function procesarVentaFinal(metodoPago, totalContado, enganche, saldoAFinanciar,
     let proyComision = null;
     try {
         if (typeof window.calcularProyeccionComisionVenta === "function") {
+            const _tc = _ventaTotalesParaComision(datosVenta.articulos, totalContado, metodoPago, enganche, planElegido, datosVenta.periodicidad);
             proyComision = window.calcularProyeccionComisionVenta({
-                vendedorId: datosVenta.vendedorId, metodoPago, totalContado, enganche,
-                plan: planElegido, articulos: datosVenta.articulos
+                vendedorId: datosVenta.vendedorId, metodoPago, totalContado: _tc.totalContado, enganche,
+                plan: (_tc.ajuste > 0.001 && metodoPago === 'credito' && _tc.totalVenta != null)
+                    ? { ...planElegido, total: _tc.totalVenta - Number(enganche || 0) } : planElegido,
+                articulos: datosVenta.articulos
             });
         }
     } catch (e) { console.error("Proyección de comisión:", e); }
@@ -3396,9 +3431,11 @@ window.ejecutarVentaAutorizadaReal = async function(metodoPago, totalContado, en
         const totalVentaReal = metodoPago === "credito"
             ? Number(enganche || 0) + Number(registroVentaAutorizada.saldoAFinanciar || 0)
             : totalContado;
+        // 💼 La comisión NO baja si el admin negoció un precio menor (ver _ventaTotalesParaComision).
+        const _tcCom = _ventaTotalesParaComision(datosVentaP.articulos, totalContado, metodoPago, enganche, planElegido, datosVentaP.periodicidad);
         window.registrarComisionVenta(folioVenta, {
-            totalContado,
-            totalVenta: totalVentaReal,
+            totalContado: _tcCom.totalContado,
+            totalVenta: _tcCom.totalVenta != null ? _tcCom.totalVenta : totalVentaReal,
             articulos: datosVentaP.articulos,
             listaProductos: productosActuales,
             clienteNombre: datosVentaP.cliente?.nombre || null,
