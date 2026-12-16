@@ -196,7 +196,7 @@
             const restante = pol ? Number(pol.montoLiquidacion) : a.saldoNominal;
             out.totalPlazo = a.totalPlan; out.restante = Math.min(restante, a.saldoNominal);
             out.totalFinal = a.enganche + a.totalPlan;
-            if (pol && pol.tipo === 'contado_1_mes') out.mensaje = 'Plan de 1 mes: se cobra el precio de contado real; no genera cupón.';
+            if (pol && pol.tipo === 'contado_1_mes') out.mensaje = (pol.primerMes ? 'Primer mes: ' : 'Plan de 1 mes: ') + 'se cobra el precio de contado real; no genera cupón.';
             else if (!a.enPlazo) out.mensaje = 'Ya pasó su plazo pactado: se liquida con el saldo vigente y sin cupón.';
             if (pol && pol.aplica && Number(pol.beneficio) > 0.01) out.cupon = { monto: Number(pol.beneficio), pct: pol.porcentajeCupon };
             if (pol && pol.tipo === 'negociada' && a.enPlazo) {

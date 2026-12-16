@@ -255,13 +255,20 @@ function _cxcEstadoPlazoCuenta(cuenta) {
     // tipo 'contado_1_mes') -- se le respeta precio de contado en su lugar.
     // 🔒 Condición negociada: sin cupón y/o sin precio menor por pago anticipado.
     const negociada = _cxcCondicionNegociadaVigente(cuenta);
-    const esPlan1Mes = mesesPlan === 1 && !(negociada && negociada.precioFijo);
+    // 💵 REGLA (Roberto, dic 2026 -- "eso nunca ha cambiado"): si el cliente liquida DENTRO DEL PRIMER MES
+    // (30 días) se le respeta el precio de CONTADO, sea cual sea su plazo; después del primer mes, dentro
+    // de su plazo, entra el cupón. Las ventas anteriores a cupones siguen con su escalera propia.
+    // `esPlan1Mes` significa ahora "precio de contado vigente" (plan de 1 mes, o cualquier plan dentro del primer mes).
+    const enPrimerMes = diasDesdeVenta <= 30;
+    const contadoPrimerMes = enPrimerMes && mesesPlan > 1 && !_cxcVentaEraPreCupones(cuenta.folio);
+    const esPlan1Mes = (mesesPlan === 1 || contadoPrimerMes) && !(negociada && negociada.precioFijo);
+    const diasContadoRestantes = Math.max(0, 30 - diasDesdeVenta);
     // 🛡️ Corregido: antes esto aplicaba un % (mal calculado) sobre
     // totalFinanciado directo. Ahora usa _cxcCalcularCuponPronto, el MISMO
     // motor que usa la emisión real -- corre la fórmula de venta dos veces
     // (tasa normal vs tasa base para cupón) y saca la diferencia en pesos.
     const periodicidadCuenta = cuenta.periodicidad || 'semanal';
-    const montoCuponCalculado = (aunEnPlazo && ventaEsNueva && mesesPlan !== 1 && !(negociada && negociada.sinCupon))
+    const montoCuponCalculado = (aunEnPlazo && ventaEsNueva && mesesPlan !== 1 && !esPlan1Mes && !(negociada && negociada.sinCupon))
         ? _cxcCuponTopadoParaPlazo(mesesPlan, capitalContado, periodicidadCuenta, totalFinanciado)
         : 0;
     const porcentajeCupon = totalFinanciado > 0 ? Math.round((montoCuponCalculado / totalFinanciado) * 1000) / 10 : 0;
@@ -272,6 +279,7 @@ function _cxcEstadoPlazoCuenta(cuenta) {
         clienteNombre: (typeof _cxcNombreClienteVigente === 'function') ? _cxcNombreClienteVigente(cuenta) : (cuenta.nombreCliente || cuenta.cliente?.nombre || 'Cliente'),
         clienteId: cuenta.clienteId || cuenta.cliente?.id || null,
         saldoActual, mesesPlan, diasDesdeVenta, diasRestantes, aunEnPlazo, semaforo, ventaEsNueva, esPlan1Mes,
+        contadoPrimerMes: esPlan1Mes && mesesPlan > 1, diasContadoRestantes,
         negociada,
         totalFinanciado, porcentajeCupon, cuponSiLiquidaHoy,
         mesesNuevoSiBrinca: mesesPlan < 6 ? mesesPlan + 1 : null
@@ -280,6 +288,10 @@ function _cxcEstadoPlazoCuenta(cuenta) {
 
 
 // Helper local de formato de moneda
+// Etiqueta del contado: "Plan de 1 mes" o "Primer mes" (pago dentro de los primeros 30 días de un plan más largo).
+function _cxcEtqContado(P) {
+    return (P && (P.primerMes || Number(P.cuenta?.plan?.meses || 0) > 1)) ? 'Primer mes' : 'Plan de 1 mes';
+}
 function _cxcDinero(v) {
     return new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' }).format(Number(v) || 0);
 }
@@ -847,7 +859,9 @@ function _cxcEvaluarPoliticaPagoAnticipado(folio, montoAbono = 0) {
     // comprometió). En vez de cupón, se le cobra el precio de CONTADO REAL
     // (capitalContado, SIN el interés del plan de 1 mes) -- un monto MENOR
     // al total nominal de ese plan.
-    if (mesesPlanOriginal === 1 && !negPrecioFijo) {
+    // 💵 Contado también en el PRIMER MES de cualquier plazo (ventas con cupones; las anteriores usan su escalera).
+    const contadoPrimerMes = mesesPlanOriginal > 1 && diasDesdeVenta <= 30 && !_cxcVentaEraPreCupones(cuenta.folio);
+    if ((mesesPlanOriginal === 1 || contadoPrimerMes) && !negPrecioFijo) {
         const montoContado = Math.max(0, capitalContado - totalPagado);
         const montoLiquidacion = Math.min(montoContado, saldoActual); // nunca mas caro que el saldo nominal
         const liquidariaContado = base.montoAbono >= montoLiquidacion - 0.01;
@@ -859,8 +873,9 @@ function _cxcEvaluarPoliticaPagoAnticipado(folio, montoAbono = 0) {
             montoLiquidacion,
             faltante: Math.max(0, montoLiquidacion - base.montoAbono),
             tipo: 'contado_1_mes',
+            primerMes: contadoPrimerMes,
             porcentajeCupon: 0,
-            mensaje: `Plan de 1 mes: no genera cupón -- se cobra precio de contado real: ${_cxcDinero(montoLiquidacion)} (sin el interés del plan).`
+            mensaje: `${contadoPrimerMes ? 'Primer mes' : 'Plan de 1 mes'}: no genera cupón -- se cobra precio de contado real: ${_cxcDinero(montoLiquidacion)} (sin intereses).`
         };
     }
 
@@ -1379,8 +1394,8 @@ function _cxcResumenPoliticaPagoAnticipado(politica, esDirecto = false) {
 
     if (politica.tipo === "contado_1_mes") {
         return {
-            titulo: `Politica de pago anticipado: precio de contado (plan de 1 mes)`,
-            detalle: `Plan de 1 mes -- no genera cupon. Se cobra el precio de contado real, sin el interes del plan: ${_cxcDinero(politica.montoLiquidacion)}.${moratorioTxt}`,
+            titulo: `Politica de pago anticipado: precio de contado (${_cxcEtqContado(politica).toLowerCase()})`,
+            detalle: `${_cxcEtqContado(politica)} -- no genera cupon. Se cobra el precio de contado real, sin el interes del plan: ${_cxcDinero(politica.montoLiquidacion)}.${moratorioTxt}`,
             nota: modoTxt
         };
     }
@@ -2086,7 +2101,7 @@ function _cxcGuiaAbonoVisorHTML(folio) {
                 + (E.origen === 'actual' ? '<br>⚠️ Esta cuenta no tiene escalera propia guardada; el monto se estimó con las tarifas actuales. Confírmalo con administración antes de prometerlo.' : '') + morTxt;
         } else if (P.tipo === 'contado_1_mes') {
             t = 'verde';
-            cuerpo = `Plan de 1 mes: se cobra el <b>precio de contado real</b>${P.aplica ? `, ${d(P.saldoActual - P.montoLiquidacion)} menos que el saldo` : ''}. No genera cupón.${morTxt}`;
+            cuerpo = `${_cxcEtqContado(P)}: se cobra el <b>precio de contado real</b>${P.aplica ? `, ${d(P.saldoActual - P.montoLiquidacion)} menos que el saldo` : ''}. No genera cupón.${morTxt}`;
         } else if (P.tipo === 'negociada') {
             cuerpo = `Precio negociado: se liquida con el saldo vigente, sin descuento por pago anticipado${P.negociada?.sinCupon ? ' y <b>sin cupón</b>' : ''}.${morTxt}`;
         } else if (P.tipo === 'pronto_pago_flat') {
@@ -2155,7 +2170,7 @@ window._cxcEditarCondicionNegociada = function(folio) {
             </label>
             <label style="display:flex;gap:10px;align-items:flex-start;padding:10px;border:1px solid #e2e8f0;border-radius:10px;margin-bottom:8px;cursor:pointer;">
                 <input type="checkbox" id="chkCondPrecioFijo" ${actual.precioFijo ? 'checked' : ''} style="width:20px;height:20px;margin-top:2px;">
-                <span><b>Sin precio menor por pago anticipado</b><br><small style="color:#64748b;">Liquidar antes no baja el monto: ni precio de contado (plan de 1 mes) ni escalera.</small></span>
+                <span><b>Sin precio menor por pago anticipado</b><br><small style="color:#64748b;">Liquidar antes no baja el monto: ni precio de contado (primer mes / plan de 1 mes) ni escalera.</small></span>
             </label>
             <p style="margin:8px 0 0;font-size:11px;color:#64748b;">Rige solo mientras la cuenta siga en ${_cxcMesesTxt(mesesPlan)}. Si pasa a un plazo mayor, aplican las tasas y reglas normales.</p>
             <div style="display:flex;gap:8px;margin-top:14px;">
@@ -2234,7 +2249,7 @@ function _cxcGuiaAbonoEstadoHTML(folio, monto) {
         const ahorro = P.saldoActual - P.montoLiquidacion;
         let titulo, detalle;
         if (P.tipo === 'contado_1_mes') {
-            titulo = 'LIQUIDA A PRECIO DE CONTADO (PLAN 1 MES)';
+            titulo = `LIQUIDA A PRECIO DE CONTADO (${_cxcEtqContado(P).toUpperCase()})`;
             detalle = `Se cobran <b>${d(P.montoLiquidacion)}</b>${ahorro > 0.01 ? `, ${d(ahorro)} menos que su saldo` : ''}. Sin cupón.`;
         } else if (P.tipo === 'escalera_vigente') {
             const E = P.escalera || {};
@@ -2713,7 +2728,7 @@ async function _procesarAbonoAvanzadoAsync(folio, montoOriginal, saldoActual, ap
         // cayera la fecha mal interpretada.
         const ventaEsNueva = _cxcFolioEsConsecutivoNuevo(cuenta.folio);
         const beneficioTxt = esContado1Mes
-            ? `\nPlan de 1 mes: no genera cupón -- se cobra precio de contado real (sin el interés del plan).`
+            ? `\n${_cxcEtqContado(politicaAbono)}: no genera cupón -- se cobra precio de contado real (sin intereses).`
             : esEscalera
             ? `\nVenta anterior a cupones: se cobra ${politicaAbono.escalera?.etapa === 'contado' ? 'el precio de contado real (primer mes)' : `el precio del plazo en el que va (${politicaAbono.escalera?.mesesTarifa} mes(es))`}. Saldo nominal: ${_cxcDinero(politicaAbono.saldoActual)}. Sin cupón.${politicaAbono.escalera?.origen === 'actual' ? '\n⚠️ Sin escalera propia guardada: monto estimado con tarifas actuales.' : ''}`
             : (politicaAbono.beneficio > 0.01
@@ -2725,7 +2740,7 @@ async function _procesarAbonoAvanzadoAsync(folio, montoOriginal, saldoActual, ap
             ? `\n\nCapturaste ${_cxcDinero(montoAbonoInput)}, pero se aplicara el monto correcto por politica.`
             : "";
         const encabezado = esContado1Mes
-            ? `LIQUIDACION A PRECIO DE CONTADO (PLAN 1 MES)\n\nMonto a cobrar: ${_cxcDinero(politicaAbono.montoLiquidacion)}`
+            ? `LIQUIDACION A PRECIO DE CONTADO (${_cxcEtqContado(politicaAbono).toUpperCase()})\n\nMonto a cobrar: ${_cxcDinero(politicaAbono.montoLiquidacion)}`
             : esEscalera
             ? `LIQUIDACION A PRECIO DEL PLAZO VIGENTE\n\nMonto a cobrar: ${_cxcDinero(politicaAbono.montoLiquidacion)}`
             : `LIQUIDACION DENTRO DEL PLAZO PACTADO\n\nMonto a cobrar (saldo nominal, sin descuento): ${_cxcDinero(politicaAbono.montoLiquidacion)}`;
@@ -2737,14 +2752,14 @@ async function _procesarAbonoAvanzadoAsync(folio, montoOriginal, saldoActual, ap
                 : null;
             // 🛡️ CORREGIDO: tipoPolitica se usaba más abajo sin declarar --
             // se declara aquí, junto con el resto del bloque que la usa.
-            const tipoPolitica = esContado1Mes ? 'Plan de 1 mes (precio de contado, sin cupón)' : (esEscalera ? 'Precio del plazo vigente (venta anterior a cupones, sin cupón)' : 'Pago dentro del plazo pactado');
+            const tipoPolitica = esContado1Mes ? `${_cxcEtqContado(politicaAbono)} (precio de contado, sin cupón)` : (esEscalera ? 'Precio del plazo vigente (venta anterior a cupones, sin cupón)' : 'Pago dentro del plazo pactado');
             // 🆕 Monto condonado (sin cupón) para el Estado de Resultados:
             // el ingreso financiero de esta venta ya se contó completo desde
             // el día de la venta -- si no hay cupón, esta diferencia nunca
             // se va a cobrar y hay que dejar rastro para poder restarla.
             montoCondonadoPolitica = (!cuponEmitido) ? Math.max(0, Number(saldoActual || 0) - Number(politicaAbono.montoLiquidacion || 0)) : 0;
             motivoCondonacionPolitica = esContado1Mes
-                ? 'Plan de 1 mes liquidado a precio de contado (sin cupón)'
+                ? `${_cxcEtqContado(politicaAbono)} liquidado a precio de contado (sin cupón)`
                 : esEscalera
                 ? `Venta anterior a cupones liquidada a ${politicaAbono.escalera?.etapa === 'contado' ? 'precio de contado (primer mes)' : `precio del plazo vigente (${politicaAbono.escalera?.mesesTarifa} mes(es))`}, sin cupón`
                 : 'Cuenta vigente (de antes del cambio a cupones) liquidada dentro de plazo (sin cupón)';
@@ -3400,7 +3415,7 @@ function generarTicketAbonoTermico(datosAbono) {
             ? _cxcEstadoPlazoCuenta(cuentaFrescaParaAviso) : null;
         if (estadoPlazo?.aunEnPlazo) {
             avisoCuponHTML = estadoPlazo.esPlan1Mes
-                ? `<div class="mensaje-ok" style="margin:6px 0;">💵 Recuerde: si liquida su cuenta dentro de su plazo pactado (le quedan ${estadoPlazo.diasRestantes} día(s)), se le respeta el precio de contado real de su mercancía, sin el interés de este plan.</div>`
+                ? `<div class="mensaje-ok" style="margin:6px 0;">💵 Recuerde: si liquida su cuenta ${estadoPlazo.contadoPrimerMes ? `dentro del primer mes (le quedan ${estadoPlazo.diasContadoRestantes} día(s))` : `dentro de su plazo pactado (le quedan ${estadoPlazo.diasRestantes} día(s))`}, se le respeta el precio de contado real de su mercancía, sin intereses.</div>`
                 : (estadoPlazo.ventaEsNueva && estadoPlazo.cuponSiLiquidaHoy > 0.01
                     ? `<div class="mensaje-ok" style="margin:6px 0;">🎟️ Recuerde: si liquida su cuenta dentro de su plazo pactado (le quedan ${estadoPlazo.diasRestantes} día(s)), recibe un cupón de saldo a favor de aprox. ${dineroFmt(estadoPlazo.cuponSiLiquidaHoy)} (${estadoPlazo.porcentajeCupon}% del total financiado), aplicable en su siguiente compra.</div>`
                     : '');

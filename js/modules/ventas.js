@@ -1741,11 +1741,11 @@ function _mostrarPopupBeneficioPlan(planes, index, capitalContado, periodicidad)
             <h3 style="margin:0 0 4px;font-size:16px;">🎟️ Cupón por pago anticipado</h3>
             <p style="margin:0 0 14px;font-size:12px;color:#64748b;">Plan elegido: ${planElegido.meses} meses (${dinero(planElegido.total)} total financiado).</p>
             <div style="background:#faf5ff;border:1px solid #e9d5ff;border-radius:12px;padding:16px;text-align:center;">
-                <div style="font-size:11px;font-weight:800;color:#7e22ce;text-transform:uppercase;">Si liquida dentro de su plazo pactado</div>
+                <div style="font-size:11px;font-weight:800;color:#7e22ce;text-transform:uppercase;">${_neg?.precioFijo ? 'Si liquida dentro de su plazo pactado' : 'Si liquida después del primer mes, dentro de su plazo'}</div>
                 <div style="font-size:24px;font-weight:900;color:#581c87;margin:6px 0;">${dinero(montoCupon)}</div>
                 <div style="font-size:11px;color:#7e22ce;">${porcentajeCupon}% del total financiado, como cupón</div>
             </div>
-            <p style="margin:12px 0 0;font-size:11px;color:#64748b;">Paga el saldo completo (sin descuento en el monto) y recibe este cupón de saldo a favor, vigente 3 meses, aplicable en su próxima compra (contado, crédito o apartado). No es reembolsable en efectivo.</p>
+            <p style="margin:12px 0 0;font-size:11px;color:#64748b;">${_neg?.precioFijo ? '' : `Si liquida dentro del <b>primer mes (30 días)</b> se le respeta el <b>precio de contado</b>: ${dinero(capitalContado)}. `}Después del primer mes paga el saldo completo (sin descuento en el monto) y recibe este cupón de saldo a favor, vigente 3 meses, aplicable en su próxima compra (contado, crédito o apartado). No es reembolsable en efectivo.</p>
             <button onclick="document.getElementById('popupBeneficioPlan')?.remove()" style="width:100%;margin-top:14px;padding:10px;background:#0f172a;color:white;border:none;border-radius:10px;font-weight:bold;cursor:pointer;">Entendido</button>
         </div>`;
     document.body.appendChild(overlay);
@@ -3526,15 +3526,20 @@ function generarLeyendaPagare(datosVenta, totalAPagar, esCompacta = false) {
     // dejar en el contrato impreso una cifra que pueda quedar desactualizada.
     const _negC = datosVenta.condicionNegociada || null;
     const _mesesC = Number(datosVenta.plan?.meses || 0);
-    let clausulaCupon;
-    if (!_negC || (!_negC.sinCupon && !_negC.precioFijo)) {
-        clausulaCupon = ` El cliente podrá acceder a la Política de Pago Anticipado vigente: si liquida su cuenta dentro del plazo aquí pactado, en el plan de 1 mes se le respeta el precio de contado real de la mercancía (sin el interés de este plan); en plazos mayores recibe un cupón de saldo a favor -- vigente 3 meses, aplicable en su siguiente compra -- calculado conforme a las reglas vigentes al momento de liquidar. Consulte el detalle y el monto estimado de su cupón en este mismo comprobante.`;
-    } else if (_mesesC === 1) {
-        // 🔒 Precio negociado: solo se menciona lo que de verdad aplica; si no aplica nada, no se escribe nada.
-        clausulaCupon = _negC.precioFijo ? '' : ` El cliente podrá acceder a la Política de Pago Anticipado vigente: si liquida su cuenta dentro del plazo aquí pactado, se le respeta el precio de contado real de la mercancía (sin el interés de este plan).`;
-    } else {
-        clausulaCupon = _negC.sinCupon ? '' : ` El cliente podrá acceder a la Política de Pago Anticipado vigente: si liquida su cuenta dentro del plazo aquí pactado, recibe un cupón de saldo a favor -- vigente 3 meses, aplicable en su siguiente compra -- calculado conforme a las reglas vigentes al momento de liquidar. Consulte el detalle y el monto estimado de su cupón en este mismo comprobante.`;
-    }
+    // 💵 Política (Roberto): dentro del primer mes (30 días) se respeta el precio de contado, sea cual sea el plazo;
+    // después del primer mes y dentro del plazo, cupón. El plan de 1 mes nunca da cupón.
+    // 🔒 Precio negociado: solo se menciona lo que de verdad aplica; si no aplica nada, no se escribe nada.
+    const _hayContadoC = !(_negC && _negC.precioFijo);
+    const _hayCuponC = _mesesC > 1 && !(_negC && _negC.sinCupon);
+    const _partesC = [];
+    if (_hayContadoC) _partesC.push(_mesesC === 1
+        ? 'si liquida su cuenta dentro del plazo aquí pactado, se le respeta el precio de contado real de la mercancía (sin el interés de este plan)'
+        : 'si liquida su cuenta dentro del primer mes (30 días), se le respeta el precio de contado real de la mercancía (sin intereses)');
+    if (_hayCuponC) _partesC.push((_hayContadoC ? 'después del primer mes y dentro del plazo aquí pactado' : 'si liquida su cuenta dentro del plazo aquí pactado')
+        + ', recibe un cupón de saldo a favor -- vigente 3 meses, aplicable en su siguiente compra -- calculado conforme a las reglas vigentes al momento de liquidar');
+    const clausulaCupon = _partesC.length
+        ? ` El cliente podrá acceder a la Política de Pago Anticipado vigente: ${_partesC.join('; ')}.${_hayCuponC ? ' Consulte el detalle y el monto estimado de su cupón en este mismo comprobante.' : ''}`
+        : '';
 
     if (esCompacta) {
         return `PAGARÉ: Yo ${cliente} me obligo a pagar a la orden de Roberto Escobedo Vega la cantidad de ${dinero(totalAPagar)} conforme al calendario de pagos; incumplimiento genera interés moratorio del 2% mensual; firmado  en Santiago Cuaula Tlaxcala el ${fecha}.${clausulaCupon}`;
@@ -3644,24 +3649,32 @@ function generarTicketMediaHoja(datosVenta) {
         const mesesPlanElegido = Number(datosVenta.plan?.meses || 0);
         // 🔒 Precio negociado: el ticket no promete cupón/precio de contado que no aplica.
         const negT = datosVenta.condicionNegociada || null;
-        const negSinPrecioMenor = !!(negT && mesesPlanElegido === 1 && negT.precioFijo);
-        const negSinCupon = !!(negT && mesesPlanElegido > 1 && negT.sinCupon);
-        if (negSinPrecioMenor || negSinCupon) {
-            cuponAvisoHTML = ''; // el cliente no ve ninguna mención (decisión de Roberto)
-        } else if (mesesPlanElegido === 1) {
-            cuponAvisoHTML = `
+        const negPrecioFijoT = !!(negT && negT.precioFijo);
+        const negSinCuponT = !!(negT && negT.sinCupon);
+        // 💵 Primer mes: precio de contado en cualquier plazo (decisión de Roberto). Si la venta es negociada
+        // "sin precio menor", no se menciona; si es "sin cupón", no se menciona el cupón. Sin nada que mencionar, no se imprime nada.
+        if (mesesPlanElegido === 1) {
+            cuponAvisoHTML = negPrecioFijoT ? '' : `
                 <div style="background:#ecfdf5; border:1px solid #a7f3d0; border-radius:6px; padding:8px; margin:8px 0; font-size:10px; color:#065f46;">
                     💵 <b>Plan de 1 mes:</b> si liquida su cuenta dentro del plazo pactado, se le respeta el precio de contado real de la mercancía (sin el interés de este plan) -- no genera cupón.
                 </div>`;
         } else if (mesesPlanElegido > 1) {
-            const beneficioEstimado = (typeof window._cxcCuponTopadoParaPlazo === 'function')
-                ? window._cxcCuponTopadoParaPlazo(mesesPlanElegido, saldoParaPlanes, periodicidad, totalAPagar)
-                : 0;
-            const pctEstimado = (beneficioEstimado > 0.01 && totalAPagar > 0) ? Math.round((beneficioEstimado / totalAPagar) * 1000) / 10 : null;
-            cuponAvisoHTML = `
-                <div style="background:#faf5ff; border:1px solid #e9d5ff; border-radius:6px; padding:8px; margin:8px 0; font-size:10px; color:#581c87;">
-                    🎟️ <b>Si paga a tiempo, le conviene:</b> si liquida su cuenta antes de que termine su plazo pactado (${mesesPlanElegido} meses), recibe un cupón de saldo a favor${pctEstimado ? ` estimado en ${dinero(beneficioEstimado)} (${pctEstimado}% del total financiado)` : ''}, aplicable en su siguiente compra. Vigente 3 meses -- no reembolsable en efectivo salvo autorización.
+            const avisoContadoT = negPrecioFijoT ? '' : `
+                <div style="background:#ecfdf5; border:1px solid #a7f3d0; border-radius:6px; padding:8px; margin:8px 0; font-size:10px; color:#065f46;">
+                    💵 <b>Primer mes:</b> si liquida su cuenta dentro de los primeros 30 días, se le respeta el precio de contado real de la mercancía (sin intereses).
                 </div>`;
+            let avisoCuponT = '';
+            if (!negSinCuponT) {
+                const beneficioEstimado = (typeof window._cxcCuponTopadoParaPlazo === 'function')
+                    ? window._cxcCuponTopadoParaPlazo(mesesPlanElegido, saldoParaPlanes, periodicidad, totalAPagar)
+                    : 0;
+                const pctEstimado = (beneficioEstimado > 0.01 && totalAPagar > 0) ? Math.round((beneficioEstimado / totalAPagar) * 1000) / 10 : null;
+                avisoCuponT = `
+                <div style="background:#faf5ff; border:1px solid #e9d5ff; border-radius:6px; padding:8px; margin:8px 0; font-size:10px; color:#581c87;">
+                    🎟️ <b>Si paga a tiempo, le conviene:</b> si liquida su cuenta ${negPrecioFijoT ? '' : 'después del primer mes y '}antes de que termine su plazo pactado (${mesesPlanElegido} meses), recibe un cupón de saldo a favor${pctEstimado ? ` estimado en ${dinero(beneficioEstimado)} (${pctEstimado}% del total financiado)` : ''}, aplicable en su siguiente compra. Vigente 3 meses -- no reembolsable en efectivo salvo autorización.
+                </div>`;
+            }
+            cuponAvisoHTML = avisoContadoT + avisoCuponT;
         }
     }
 
