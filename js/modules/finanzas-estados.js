@@ -547,14 +547,16 @@ function _efCalcularEstadoResultados(desdeStr, hastaStr) {
     //   asociación de ingresos y gastos (NIF A-2): esa venta futura puede no
     //   tener ninguna relación con el crédito que originó el cupón.
     const cuponesCliente = StorageService.get('cuponesCliente', []);
+    // 💰 Los saldos a favor por SOBRANTE de abono (esSobrante) son dinero recibido del cliente, no un beneficio
+    // otorgado: no se restan al emitirse ni se recuperan al cancelarse. Solo viven en el Balance (pasivo).
     const cuponesEmitidosEnPeriodo = cuponesCliente
-        .filter(c => _efEnRango(c.fechaEmision, desde, hasta))
+        .filter(c => !c.esSobrante && _efEnRango(c.fechaEmision, desde, hasta))
         .reduce((s, c) => s + (Number(c.montoOriginal) || 0), 0);
     const cuponesVencidosEnPeriodo = cuponesCliente
-        .filter(c => c.estado === 'Vencido' && _efEnRango(c.fechaMarcadoVencido, desde, hasta))
+        .filter(c => !c.esSobrante && c.estado === 'Vencido' && _efEnRango(c.fechaMarcadoVencido, desde, hasta))
         .reduce((s, c) => s + (Number(c.montoDisponible) || 0), 0);
     const cuponesCanceladosEnPeriodo = cuponesCliente
-        .filter(c => c.estado === 'Cancelado' && _efEnRango(c.fechaCancelacion, desde, hasta))
+        .filter(c => !c.esSobrante && c.estado === 'Cancelado' && _efEnRango(c.fechaCancelacion, desde, hasta))
         .reduce((s, c) => s + (Number(c.montoAlCancelar) || 0), 0);
     const cuponesRecuperadosEnPeriodo = cuponesVencidosEnPeriodo + cuponesCanceladosEnPeriodo;
 
@@ -823,9 +825,16 @@ function _efCalcularBalanceGeneral(hastaStr) {
     // ellos, ya no representan una obligación real de canje.
     const cuponesCliente = StorageService.get('cuponesCliente', []);
     const totalCuponesPorCanjear = cuponesCliente
-        .filter(c => c.estado === 'Activo' && !(typeof window._cxcCuponVencido === 'function'
+        .filter(c => !c.esSobrante && c.estado === 'Activo' && !(typeof window._cxcCuponVencido === 'function'
             ? window._cxcCuponVencido(c)
             : (c.fechaVencimiento && new Date(c.fechaVencimiento) < new Date()))) // respaldo si cxc.js no está cargado
+        .reduce((s, c) => s + Math.max(0, Number(c.montoDisponible) || 0), 0);
+
+    // 💰 Saldos a favor de clientes por SOBRANTE de abono (cxc.js, _cxcRegistrarSobranteSaldoFavor): el cliente
+    // pagó de más, el dinero ya está en caja/bancos (activo) y se le debe -- es un PASIVO, no una cuenta por
+    // cobrar. No vence y no pasa por el Estado de Resultados.
+    const totalSaldosFavorClientes = cuponesCliente
+        .filter(c => c.esSobrante && c.estado === 'Activo')
         .reduce((s, c) => s + Math.max(0, Number(c.montoDisponible) || 0), 0);
 
     // 💵 Anticipos de comisión a vendedores (vendedores.js): cuando se
@@ -863,7 +872,7 @@ function _efCalcularBalanceGeneral(hastaStr) {
             .reduce((s, b) => s + (Number(b.montoVivo) || 0), 0);
 
     const totalActivo = totalEfectivoBancos + totalCxC + totalPrestamosPorCobrar + totalInventario + totalSaldoFavorProveedores + totalAnticiposComisionPorCobrar;
-    const totalPasivo = totalCxP + totalDeudaMSI + totalCuponesPorCanjear + totalComisionesPorPagar;
+    const totalPasivo = totalCxP + totalDeudaMSI + totalCuponesPorCanjear + totalSaldosFavorClientes + totalComisionesPorPagar;
 
     const { neto: capitalAportadoNeto, aportado, retirado } = _efTotalesCapital();
     const utilidadesAcumuladas = totalActivo - totalPasivo - capitalAportadoNeto;
@@ -878,6 +887,7 @@ function _efCalcularBalanceGeneral(hastaStr) {
         totalInventario,
         totalSaldoFavorProveedores,
         totalCuponesPorCanjear,
+        totalSaldosFavorClientes,
         totalAnticiposComisionPorCobrar,
         totalActivo,
         totalCxP, totalDeudaMSI, totalComisionesPorPagar, totalPasivo,
@@ -1146,6 +1156,7 @@ function renderEstadosFinancieros() {
                 <tr style="border-bottom:1px solid #e5e7eb;"><td style="padding:8px;">Cuentas por pagar (proveedores)</td><td style="padding:8px;text-align:right;">${_efDinero(bg.totalCxP)}</td></tr>
                 <tr style="border-bottom:1px solid #e5e7eb;"><td style="padding:8px;">Deuda TDC a MSI</td><td style="padding:8px;text-align:right;">${_efDinero(bg.totalDeudaMSI)}</td></tr>
                 <tr style="border-bottom:1px solid #e5e7eb;"><td style="padding:8px;">Cupones por canjear<span title="Cupones de saldo a favor activos y no vencidos (beneficio por pago anticipado). Es dinero/valor que se le debe a los clientes hasta que lo canjeen o venza." style="cursor:help;"> ℹ️</span></td><td style="padding:8px;text-align:right;">${_efDinero(bg.totalCuponesPorCanjear)}</td></tr>
+                <tr style="border-bottom:1px solid #e5e7eb;"><td style="padding:8px;">Saldos a favor de clientes (sobrantes)<span title="Dinero que el cliente pagó de más en una liquidación y que ya está en caja/bancos. Se le debe hasta que lo use en una compra, por eso es un pasivo (no una cuenta por cobrar). No vence y no afecta el Estado de Resultados." style="cursor:help;color:#6b7280;margin-left:4px;">ⓘ</span></td><td style="padding:8px;text-align:right;">${_efDinero(bg.totalSaldosFavorClientes)}</td></tr>
                 <tr style="border-bottom:1px solid #e5e7eb;"><td style="padding:8px;">Comisiones devengadas por pagar<span title="Comisiones de vendedores ya reconocidas como gasto (al momento de la venta) pero aún no pagadas ni cubiertas con anticipo." style="cursor:help;"> ℹ️</span></td><td style="padding:8px;text-align:right;">${_efDinero(bg.totalComisionesPorPagar)}</td></tr>
                 <tr style="border-bottom:1px solid #e5e7eb;"><td style="padding:8px;">Capital aportado (neto)</td><td style="padding:8px;text-align:right;">${_efDinero(bg.capitalAportadoNeto)}</td></tr>
                 <tr style="border-bottom:1px solid #e5e7eb;"><td style="padding:8px;">Utilidades acumuladas</td><td style="padding:8px;text-align:right;">${_efDinero(bg.utilidadesAcumuladas)}</td></tr>

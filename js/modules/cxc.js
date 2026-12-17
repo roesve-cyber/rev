@@ -588,6 +588,74 @@ function _cxcEmitirCuponBeneficio(cuenta, folio, montoBeneficio, motivo) {
     return cupon;
 }
 
+// 💰 SALDO A FAVOR POR SOBRANTE (dic 2026, decisión de Roberto): cuando el cliente paga de MÁS en una
+// liquidación por política (caso Lucero: mandó $5,200 y se liquidaba con $4,240), el abono se aplica por el
+// monto de política y la diferencia queda como saldo a favor del cliente, canjeable en su próxima compra
+// (contado, crédito o apartado). A diferencia del cupón de pronto pago:
+//   · es DINERO RECIBIDO: entra completo a caja (el abono por el monto de política + un ingreso por el sobrante);
+//   · NO vence (el dinero es del cliente) y NO pega al Estado de Resultados: ni al emitirse, ni al cancelarse, ni
+//     al vencer. En el Balance es un PASIVO ("Saldos a favor de clientes (sobrantes)").
+// Se registra hasta que el abono se aplica de verdad (no al capturarlo), para no dejar registros huérfanos si la
+// Bóveda lo rechaza. Es idempotente: el id del cupón sale del id de la operación del abono.
+function _cxcRegistrarSobranteSaldoFavor(a, cuenta, idOperacionAbono) {
+    const monto = Math.round(Number(a?.montoSobrante || 0) * 100) / 100;
+    if (monto <= 0.01) return null;
+    const cuponId = `cupon_sobrante_${idOperacionAbono}`;
+    const cupones = StorageService.get("cuponesCliente", []);
+    const yaExiste = cupones.find(c => c.id === cuponId);
+    if (yaExiste) return yaExiste;
+    if (typeof window._ingresarCuenta !== 'function') {
+        alert(`⚠️ El abono se aplicó, pero NO se pudo registrar el sobrante de ${_cxcDinero(monto)} (módulo de caja no disponible). Regístralo a mano como ingreso y como saldo a favor del cliente.`);
+        return null;
+    }
+    const ingresoOk = window._ingresarCuenta({
+        monto, cuentaId: a.cuentaId, etiqueta: a.etiquetaCuenta,
+        concepto: `Saldo a favor (sobrante de abono) - ${a.clienteNombre || ''} - ${a.folioCXC}`,
+        referencia: `SOBRANTE-${a.folioCXC}`, fecha: a.fechaAbonoIso,
+        idOperacion: `sobrante-${idOperacionAbono}`,
+        grupoConciliacion: a.grupoConciliacion || '', referenciaBancaria: a.referenciaBancaria || '',
+        foliosGrupo: a.grupoConciliacion ? [a.folioCXC] : []
+    });
+    if (!ingresoOk) {
+        alert(`⚠️ El abono se aplicó, pero NO se pudo registrar el ingreso a caja del sobrante de ${_cxcDinero(monto)}. Regístralo a mano (Movimiento Manual) y deja ese monto como saldo a favor del cliente.`);
+        return null;
+    }
+    const lejano = new Date(); lejano.setFullYear(lejano.getFullYear() + 10);
+    const cupon = {
+        id: cuponId,
+        codigo: _cxcGenerarCodigoCupon(),
+        clienteId: cuenta?.clienteId || cuenta?.cliente?.id || null,
+        clienteNombre: a.clienteNombre || _cxcNombreClienteVigente(cuenta || {}),
+        folioOrigen: a.folioCXC,
+        montoOriginal: monto,
+        montoDisponible: monto,
+        estado: 'Activo',
+        esSobrante: true, // 💰 no vence y no afecta el Estado de Resultados (ver _cxcCuponVencido y finanzas-estados.js)
+        idOperacionOrigen: idOperacionAbono,
+        motivoOrigen: `Saldo a favor por sobrante de abono (el cliente pagó ${_cxcDinero(Number(a.montoAbonado || 0) + monto)}, la cuenta se liquidó con ${_cxcDinero(a.montoAbonado || 0)})`,
+        fechaEmision: new Date().toISOString(),
+        fechaVencimiento: lejano.toISOString(), // respaldo: _cxcCuponVencido ya ignora este campo para sobrantes
+        historialUso: []
+    };
+    cupones.push(cupon);
+    StorageService.set("cuponesCliente", cupones);
+    if (window.AuditService?.log) {
+        window.AuditService.log({
+            accion: 'SALDO_FAVOR_SOBRANTE', modulo: 'CxC', entidad: 'Cupon', entidadId: cupon.id,
+            detalle: `Sobrante de ${_cxcDinero(monto)} de ${cupon.clienteNombre} (folio ${a.folioCXC}) registrado como saldo a favor (cupón ${cupon.codigo}) e ingresado a caja.`,
+            monto, severidad: 'normal', datos: { cupon }
+        });
+    }
+    if (typeof notificarBovedaAutorizacion === 'function') {
+        notificarBovedaAutorizacion({
+            tipo: 'saldoFavorSobrante',
+            titulo: '💰 Saldo a favor por sobrante',
+            cuerpo: `${cupon.clienteNombre}: ${_cxcDinero(monto)} de más en el folio ${a.folioCXC} quedaron como saldo a favor (cupón ${cupon.codigo}, no vence).`
+        }).catch(() => {});
+    }
+    return cupon;
+}
+
 // 🆕 Registro explícito de condonaciones por política de pago anticipado
 // SIN cupón (plan de 1 mes, o ventas vigentes de antes del cambio a
 // cupones). Antes esto no dejaba ningún rastro: _cxcEvaluarPoliticaPagoAnticipado
@@ -633,6 +701,7 @@ function _cxcRegistrarCondonacionPolitica(cuenta, folio, montoCondonado, motivo,
 // cuentas-bancarias -- es saldo a favor, no efectivo, así que jamás debe
 // contarse como ingreso de caja real.
 function _cxcCuponVencido(cupon) {
+    if (cupon && cupon.esSobrante) return false; // 💰 saldo a favor por sobrante: dinero del cliente, no vence
     return !!cupon.fechaVencimiento && new Date(cupon.fechaVencimiento) < new Date();
 }
 
@@ -2253,12 +2322,17 @@ function _cxcGuiaAbonoEstadoHTML(folio, monto) {
         return caja('#991b1b', '#fee2e2', '#dc2626', `<b>MONTO MAYOR AL PERMITIDO</b><br>El máximo que se puede cobrar es <b>${d(maximo)}</b>. El sistema no dejará aplicar este abono.${notasHTML}`);
     }
 
-    // 🛑 SOBRANTE (caso Lucero, 15-dic-2026): el cliente mandó $5,200 y la política cobraba $4,240; el sistema
-    // aplicó solo $4,240 y condonó el resto sin que quedara claro que sobraban $960 en el banco. Ahora, si lo
-    // capturado es mayor al monto de política, se muestra en ROJO y el abono NO se deja aplicar con ese monto.
+    // 💰 SOBRANTE (caso Lucero, 15-dic-2026): el cliente mandó $5,200 y la política cobraba $4,240; antes el sistema
+    // aplicaba $4,240 y los $960 se perdían sin aviso claro. Ahora se muestra bien visible y, si se confirma, la
+    // diferencia queda como saldo a favor del cliente (y entra a caja completa).
     if (P.aplica && P.liquidaria && m > P.montoLiquidacion + 0.01) {
         const sobra = m - P.montoLiquidacion;
-        return caja('#991b1b', '#fee2e2', '#dc2626', `<b>⚠️ EL CLIENTE NO DEBE PAGAR ESTE MONTO</b><br>Por política (${_cxcEsc_Html_Tipo(P)}) esta cuenta se liquida con <b>${d(P.montoLiquidacion)}</b>. Capturaste <b>${d(m)}</b>: <b>sobrarían ${d(sobra)}</b>.<br>El sistema no registra más que el monto de política y <b>no dejará aplicar este abono con ese monto</b>. Si el cliente ya pagó de más, devuélvele la diferencia (${d(sobra)}) o decide qué hacer con ella antes de capturar.<br><button type="button" onclick="_cxcUsarMontoLiquidacion('${_cxcEscHTML(folio)}', ${Number(P.montoLiquidacion).toFixed(2)})" style="margin-top:8px;padding:8px 12px;border-radius:7px;border:1px solid #991b1b;background:white;color:#991b1b;font-weight:800;font-size:12.5px;cursor:pointer;">Usar ${d(P.montoLiquidacion)}</button>${notasHTML}`);
+        const hayCliente = !!(G.cuenta && (G.cuenta.clienteId || G.cuenta.cliente?.id));
+        const botonUsar = `<button type="button" onclick="_cxcUsarMontoLiquidacion('${_cxcEscHTML(folio)}', ${Number(P.montoLiquidacion).toFixed(2)})" style="margin-top:8px;padding:8px 12px;border-radius:7px;border:1px solid ${hayCliente ? '#92400e' : '#991b1b'};background:white;color:${hayCliente ? '#92400e' : '#991b1b'};font-weight:800;font-size:12.5px;cursor:pointer;">Cobrar solo ${d(P.montoLiquidacion)}</button>`;
+        if (hayCliente) {
+            return caja('#92400e', '#fef3c7', '#d97706', `<b>⚠️ ESTE MONTO ES MAYOR AL QUE SE DEBE COBRAR</b><br>Por política (${_cxcEsc_Html_Tipo(P)}) esta cuenta se liquida con <b>${d(P.montoLiquidacion)}</b>. Capturaste <b>${d(m)}</b>: <b>sobran ${d(sobra)}</b>.<br>Si continúas, el abono se aplica por ${d(P.montoLiquidacion)} y los <b>${d(sobra)}</b> quedan como <b>saldo a favor del cliente</b> (no vence; lo usa en su próxima compra). A caja entran los ${d(m)} completos.<br>${botonUsar}${notasHTML}`);
+        }
+        return caja('#991b1b', '#fee2e2', '#dc2626', `<b>⚠️ EL CLIENTE NO DEBE PAGAR ESTE MONTO</b><br>Por política (${_cxcEsc_Html_Tipo(P)}) esta cuenta se liquida con <b>${d(P.montoLiquidacion)}</b>. Capturaste <b>${d(m)}</b>: sobrarían <b>${d(sobra)}</b>, y esta cuenta no tiene cliente ligado para dejarle saldo a favor. El sistema no dejará aplicar este abono con ese monto.<br>${botonUsar}${notasHTML}`);
     }
 
     if (P.liquidaria) {
@@ -2671,20 +2745,20 @@ async function _procesarAbonoAvanzadoAsync(folio, montoOriginal, saldoActual, ap
         return alert(`El abono no puede ser mayor al saldo o al monto correcto por politica.\n\nSaldo visible: ${_cxcDinero(saldoActual)}\nMonto por politica: ${_cxcDinero(politicaValidacion?.montoLiquidacion || saldoActual)}`);
     }
 
-    // 🛑 SOBRANTE: si el abono liquida por política pero lo capturado es MAYOR al monto de política, no se aplica
-    // (antes se aplicaba el monto de política y el resto se perdía en silencio: el banco recibía de más y el
-    // sistema registraba de menos). Se obliga a capturar el monto correcto y se avisa a la Bóveda.
+    // 💰 SOBRANTE: si el abono liquida por política pero lo capturado es MAYOR al monto de política, el abono se
+    // aplica por el monto de política y la diferencia queda como SALDO A FAVOR del cliente (ver
+    // _cxcRegistrarSobranteSaldoFavor). Antes se aplicaba el monto de política y el resto se perdía en silencio
+    // (caso Lucero, 15-dic-2026). Se confirma explícitamente más abajo, en la ventana de liquidación.
+    // Sin cliente ligado a la cuenta no hay a quién dejarle el saldo a favor: ahí sí se bloquea.
+    let montoSobranteSaldoFavor = 0;
     if (politicaValidacion?.aplica && politicaValidacion.liquidaria
         && montoAbonoInput > Number(politicaValidacion.montoLiquidacion || 0) + 0.01) {
         const sobraPol = montoAbonoInput - Number(politicaValidacion.montoLiquidacion || 0);
-        if (typeof notificarBovedaAutorizacion === 'function') {
-            notificarBovedaAutorizacion({
-                tipo: 'prontoPagoSobrepago',
-                titulo: '💸 Posible cambio a favor del cliente',
-                cuerpo: `Folio ${folio}${politicaValidacion?.cuenta ? ` (${_cxcNombreClienteVigente(politicaValidacion.cuenta)})` : ''}: se intentó abonar ${_cxcDinero(montoAbonoInput)}, pero por política se liquida con ${_cxcDinero(politicaValidacion.montoLiquidacion)}. Sobrarían ${_cxcDinero(sobraPol)}.`
-            }).catch(() => {});
+        const _cuSob = StorageService.get("cuentasPorCobrar", []).find(c => c.folio === folio);
+        if (!(_cuSob && (_cuSob.clienteId || _cuSob.cliente?.id))) {
+            return alert(`EL CLIENTE NO DEBE PAGAR ESTE MONTO\n\nPor política esta cuenta se liquida con ${_cxcDinero(politicaValidacion.montoLiquidacion)}.\nCapturaste ${_cxcDinero(montoAbonoInput)}: sobrarían ${_cxcDinero(sobraPol)}, y esta cuenta no tiene un cliente ligado para dejarle saldo a favor.\n\nEl abono NO se aplicó. Captura ${_cxcDinero(politicaValidacion.montoLiquidacion)} y devuelve la diferencia.`);
         }
-        return alert(`EL CLIENTE NO DEBE PAGAR ESTE MONTO\n\nPor política esta cuenta se liquida con ${_cxcDinero(politicaValidacion.montoLiquidacion)}.\nCapturaste ${_cxcDinero(montoAbonoInput)}: sobrarían ${_cxcDinero(sobraPol)}.\n\nEl abono NO se aplicó. Captura ${_cxcDinero(politicaValidacion.montoLiquidacion)} y devuelve la diferencia al cliente (o decide con administración qué hacer con ella).`);
+        montoSobranteSaldoFavor = Math.round(sobraPol * 100) / 100;
     }
 
     const cuentas = StorageService.get("cuentasPorCobrar", []);
@@ -2770,9 +2844,11 @@ async function _procesarAbonoAvanzadoAsync(folio, montoOriginal, saldoActual, ap
                     ? `\nCupón por pago anticipado (${politicaAbono.porcentajeCupon}% del total financiado): ${_cxcDinero(politicaAbono.beneficio)}`
                     : `\nCuenta vigente (vendida antes del cambio a cupones) -- no genera cupón.`)
                 : "");
-        const excesoTxt = montoAbonoInput > politicaAbono.montoLiquidacion + 0.01
-            ? `\n\nCapturaste ${_cxcDinero(montoAbonoInput)}, pero se aplicara el monto correcto por politica.`
-            : "";
+        const excesoTxt = montoSobranteSaldoFavor > 0.01
+            ? `\n\n⚠️ SOBRANTE: capturaste ${_cxcDinero(montoAbonoInput)}. La cuenta se liquida con ${_cxcDinero(politicaAbono.montoLiquidacion)} y los ${_cxcDinero(montoSobranteSaldoFavor)} restantes quedarán como SALDO A FAVOR de ${_cxcNombreClienteVigente(cuenta)} (no vence; lo puede usar en su próxima compra). A caja entran los ${_cxcDinero(montoAbonoInput)} completos.`
+            : (montoAbonoInput > politicaAbono.montoLiquidacion + 0.01
+                ? `\n\nCapturaste ${_cxcDinero(montoAbonoInput)}, pero se aplicara el monto correcto por politica.`
+                : "");
         const encabezado = esContado1Mes
             ? `LIQUIDACION A PRECIO DE CONTADO (${_cxcEtqContado(politicaAbono).toUpperCase()})\n\nMonto a cobrar: ${_cxcDinero(politicaAbono.montoLiquidacion)}`
             : esEscalera
@@ -2847,7 +2923,9 @@ async function _procesarAbonoAvanzadoAsync(folio, montoOriginal, saldoActual, ap
         // hasta ejecutarAbonoAutorizadoReal, que es donde se registra de
         // verdad (solo si el abono realmente se aplica, no si se rechaza).
         montoCondonadoPolitica: montoCondonadoPolitica,
-        motivoCondonacionPolitica: motivoCondonacionPolitica
+        motivoCondonacionPolitica: motivoCondonacionPolitica,
+        // 💰 Sobrante que queda como saldo a favor (solo si la liquidación por política se confirmó).
+        montoSobrante: liquidacionPorPolitica ? montoSobranteSaldoFavor : 0
     };
 
     // 🛡️ Se ESPERA a que la nube confirme el envío (o a que el abono quede en la cola de salida
@@ -3259,7 +3337,7 @@ window.ejecutarAbonoAutorizadoReal = async function(a) {
 
             // Copia mutable de la cuenta fresca para aplicar el abono y los moratorios.
             const cuentaAct = { ...cuentaFresca, abonos: [...(cuentaFresca.abonos || [])] };
-            cuentaAct.abonos.push({ idOperacion: _idOperacionAbono || null, fecha: a.fechaAbonoStr, fechaAbonoIso: a.fechaAbonoIso, monto: a.montoAbonado, cuentaId: a.cuentaId, medioPago: a.medioPago, etiquetaCuenta: a.etiquetaCuenta, referenciaBancaria: a.referenciaBancaria || '', grupoConciliacion: a.grupoConciliacion || '', vendedorId: a.vendedorId || null, cuponEmitidoId: a.cuponEmitidoId || null });
+            cuentaAct.abonos.push({ ...(Number(a.montoSobrante || 0) > 0.01 ? { cuponSobranteId: `cupon_sobrante_${_idOperacionAbono}`, montoSobrante: Number(a.montoSobrante) } : {}), idOperacion: _idOperacionAbono || null, fecha: a.fechaAbonoStr, fechaAbonoIso: a.fechaAbonoIso, monto: a.montoAbonado, cuentaId: a.cuentaId, medioPago: a.medioPago, etiquetaCuenta: a.etiquetaCuenta, referenciaBancaria: a.referenciaBancaria || '', grupoConciliacion: a.grupoConciliacion || '', vendedorId: a.vendedorId || null, cuponEmitidoId: a.cuponEmitidoId || null });
             _cxcAplicarPagoAMoratorios(cuentaAct, montoRestante);
 
             // ⛔➡️✅ Un abono aplicado saca la cuenta de "incobrable": vuelve a cobranza normal
@@ -3364,6 +3442,11 @@ window.ejecutarAbonoAutorizadoReal = async function(a) {
             a.motivoCondonacionPolitica,
             a.fechaAbonoIso
         );
+    }
+
+    // 💰 Sobrante: el abono ya se aplicó por el monto de política; la diferencia entra a caja y queda como saldo a favor.
+    if (Number(a.montoSobrante || 0) > 0.01) {
+        _cxcRegistrarSobranteSaldoFavor(a, resultadoTx.cuentaAct || resultadoTx.resultado?.cuentaAct || null, _idOperacionAbono);
     }
 
     // ── Marcar como aprobado en la lista local persistente ────────────────
@@ -4156,6 +4239,7 @@ window.eliminarAbonoAuditoriaCxC = function(folio, abonoIndex) {
     cuenta.abonos = Array.isArray(cuenta.abonos) ? cuenta.abonos : [];
     const abono = cuenta.abonos[abonoIndex];
     if (!abono || !_cxcAbonoVigente(abono)) return alert("El abono no existe o ya fue eliminado.");
+    if (abono.cuponSobranteId) return alert(`Este abono generó un saldo a favor por sobrante (${_cxcDinero(abono.montoSobrante || 0)}) que ya entró a caja. No se puede eliminar desde aquí: primero resuelve ese saldo a favor con administración (cancelarlo o devolverlo) y luego corrige el abono.`);
 
     const monto = Number(abono.monto || 0);
     const msg = `ELIMINAR ABONO\n\nFolio: ${folio}\nCliente: ${_cxcNombreClienteVigente(cuenta)}\nMonto: ${_cxcDinero(monto)}\n\nEsto quitara el abono del estado de cuenta, recalculara saldos/pagares y retirara el ingreso de caja/banco.\n\nDeseas continuar?`;
@@ -4256,6 +4340,7 @@ window.procesarCorreccionAbono = function(folio, abonoIndex) {
     cuenta.abonos = Array.isArray(cuenta.abonos) ? cuenta.abonos : [];
     if (!cuenta.abonos[abonoIndex]) return alert("No se encontro el abono a corregir.");
     const abonoAnterior = { ...cuenta.abonos[abonoIndex] };
+    if (abonoAnterior.cuponSobranteId) return alert(`Este abono generó un saldo a favor por sobrante (${_cxcDinero(abonoAnterior.montoSobrante || 0)}) que ya entró a caja. No se puede corregir desde aquí: primero resuelve ese saldo a favor con administración (cancelarlo o devolverlo).`);
 
     const fechaObj = nuevaFecha
         ? new Date(nuevaFecha.includes('T') ? nuevaFecha : `${nuevaFecha}T12:00:00`)

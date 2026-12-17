@@ -7516,6 +7516,15 @@ function _cancelAnularCuponesEnFolio(folio, motivo) {
                 u.anuladoPorCancelacion = true;
                 u.fechaAnulacionCancelacion = new Date().toISOString();
                 u.motivoAnulacionCancelacion = motivo || 'Cancelación de venta';
+                if (c.esSobrante) {
+                    // 💰 Saldo a favor por SOBRANTE: es dinero del cliente que ya entró a caja, no un beneficio.
+                    // Si la venta donde se usó se cancela, el saldo VUELVE al cliente (no se anula).
+                    c.montoDisponible = Math.round((Number(c.montoDisponible || 0) + Number(u.monto || 0)) * 100) / 100;
+                    if (c.estado === 'Agotado') c.estado = 'Activo';
+                    u.restauradoPorSobrante = true;
+                    cambios = true;
+                    return;
+                }
                 montoAnulado += Number(u.monto || 0);
                 cuponesAfectados++;
                 codigos.push(c.codigo);
