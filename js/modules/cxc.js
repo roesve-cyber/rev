@@ -2222,6 +2222,16 @@ window._cxcEditarCondicionNegociada = function(folio) {
     };
 };
 
+// Texto corto del tipo de política (para el aviso de sobrante).
+function _cxcEsc_Html_Tipo(P) {
+    if (P.tipo === 'contado_1_mes') return `precio de contado, ${_cxcEtqContado(P).toLowerCase()}`;
+    if (P.tipo === 'escalera_vigente') {
+        const E = P.escalera || {};
+        return E.etapa === 'contado' ? 'precio de contado, primer mes' : `precio del plazo vigente, ${_cxcMesesTxt(E.mesesTarifa)}`;
+    }
+    return 'liquidación dentro de plazo';
+}
+
 // Estado dinámico: qué pasa con el monto que el vendedor va tecleando.
 function _cxcGuiaAbonoEstadoHTML(folio, monto) {
     const m = Number(monto) || 0;
@@ -2241,6 +2251,14 @@ function _cxcGuiaAbonoEstadoHTML(folio, monto) {
     const maximo = Math.max(P.saldoActual, P.montoLiquidacion);
     if (m > maximo + 0.01) {
         return caja('#991b1b', '#fee2e2', '#dc2626', `<b>MONTO MAYOR AL PERMITIDO</b><br>El máximo que se puede cobrar es <b>${d(maximo)}</b>. El sistema no dejará aplicar este abono.${notasHTML}`);
+    }
+
+    // 🛑 SOBRANTE (caso Lucero, 15-dic-2026): el cliente mandó $5,200 y la política cobraba $4,240; el sistema
+    // aplicó solo $4,240 y condonó el resto sin que quedara claro que sobraban $960 en el banco. Ahora, si lo
+    // capturado es mayor al monto de política, se muestra en ROJO y el abono NO se deja aplicar con ese monto.
+    if (P.aplica && P.liquidaria && m > P.montoLiquidacion + 0.01) {
+        const sobra = m - P.montoLiquidacion;
+        return caja('#991b1b', '#fee2e2', '#dc2626', `<b>⚠️ EL CLIENTE NO DEBE PAGAR ESTE MONTO</b><br>Por política (${_cxcEsc_Html_Tipo(P)}) esta cuenta se liquida con <b>${d(P.montoLiquidacion)}</b>. Capturaste <b>${d(m)}</b>: <b>sobrarían ${d(sobra)}</b>.<br>El sistema no registra más que el monto de política y <b>no dejará aplicar este abono con ese monto</b>. Si el cliente ya pagó de más, devuélvele la diferencia (${d(sobra)}) o decide qué hacer con ella antes de capturar.<br><button type="button" onclick="_cxcUsarMontoLiquidacion('${_cxcEscHTML(folio)}', ${Number(P.montoLiquidacion).toFixed(2)})" style="margin-top:8px;padding:8px 12px;border-radius:7px;border:1px solid #991b1b;background:white;color:#991b1b;font-weight:800;font-size:12.5px;cursor:pointer;">Usar ${d(P.montoLiquidacion)}</button>${notasHTML}`);
     }
 
     if (P.liquidaria) {
@@ -2651,6 +2669,22 @@ async function _procesarAbonoAvanzadoAsync(folio, montoOriginal, saldoActual, ap
             }).catch(() => {});
         }
         return alert(`El abono no puede ser mayor al saldo o al monto correcto por politica.\n\nSaldo visible: ${_cxcDinero(saldoActual)}\nMonto por politica: ${_cxcDinero(politicaValidacion?.montoLiquidacion || saldoActual)}`);
+    }
+
+    // 🛑 SOBRANTE: si el abono liquida por política pero lo capturado es MAYOR al monto de política, no se aplica
+    // (antes se aplicaba el monto de política y el resto se perdía en silencio: el banco recibía de más y el
+    // sistema registraba de menos). Se obliga a capturar el monto correcto y se avisa a la Bóveda.
+    if (politicaValidacion?.aplica && politicaValidacion.liquidaria
+        && montoAbonoInput > Number(politicaValidacion.montoLiquidacion || 0) + 0.01) {
+        const sobraPol = montoAbonoInput - Number(politicaValidacion.montoLiquidacion || 0);
+        if (typeof notificarBovedaAutorizacion === 'function') {
+            notificarBovedaAutorizacion({
+                tipo: 'prontoPagoSobrepago',
+                titulo: '💸 Posible cambio a favor del cliente',
+                cuerpo: `Folio ${folio}${politicaValidacion?.cuenta ? ` (${_cxcNombreClienteVigente(politicaValidacion.cuenta)})` : ''}: se intentó abonar ${_cxcDinero(montoAbonoInput)}, pero por política se liquida con ${_cxcDinero(politicaValidacion.montoLiquidacion)}. Sobrarían ${_cxcDinero(sobraPol)}.`
+            }).catch(() => {});
+        }
+        return alert(`EL CLIENTE NO DEBE PAGAR ESTE MONTO\n\nPor política esta cuenta se liquida con ${_cxcDinero(politicaValidacion.montoLiquidacion)}.\nCapturaste ${_cxcDinero(montoAbonoInput)}: sobrarían ${_cxcDinero(sobraPol)}.\n\nEl abono NO se aplicó. Captura ${_cxcDinero(politicaValidacion.montoLiquidacion)} y devuelve la diferencia al cliente (o decide con administración qué hacer con ella).`);
     }
 
     const cuentas = StorageService.get("cuentasPorCobrar", []);
