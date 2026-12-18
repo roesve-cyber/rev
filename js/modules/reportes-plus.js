@@ -724,6 +724,361 @@
         downloadCsv('reporte_ventas', csv);
     };
 
+    // ═══════════════════════════════════════════════════════════════════
+    // REPORTE DE COMPRAS · motor por renglón (artículo por artículo)
+    // ───────────────────────────────────────────────────────────────────
+    // Antes el reporte filtraba por DOCUMENTO: al elegir una categoría o un
+    // producto salía la compra completa (con todos sus artículos y su total),
+    // así que los totales, las tarjetas y el detalle no correspondían a lo
+    // filtrado. Ahora cada compra se descompone en renglones (artículo,
+    // cantidad, costo, categoría) y los filtros de PRODUCTO / CATEGORÍA /
+    // SUBCATEGORÍA se aplican al renglón: el documento se "proyecta" a lo que
+    // coincide, y TODO lo demás (tarjetas, gráficas, tablas, CSV) se calcula
+    // sobre esa proyección. Para cada renglón se sabe además con qué otros
+    // artículos se compró (solo / junto con).
+    // ═══════════════════════════════════════════════════════════════════
+    const RC_SIN_CAT = '__sin__';
+    const rcNorm = (v) => String(v ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+    const rcUnique = (list) => [...new Set(list.filter(Boolean))];
+
+    function rcLineQtyCost(item) {
+        const qty = Number(item.cantidadRec ?? item.cantidad ?? item.cant ?? 1) || 1;
+        const subtotalRaw = Number(item.subtotal || 0) || 0;
+        let costo = Number(item.costo ?? item.costoUnitario ?? item.precioCompra ?? 0) || 0;
+        if (costo <= 0 && subtotalRaw > 0 && qty > 0) costo = subtotalRaw / qty;
+        const subtotal = subtotalRaw > 0 ? subtotalRaw : qty * costo;
+        const unit = costo > 0 ? costo : (qty > 0 ? subtotal / qty : 0);
+        return { qty, unit, subtotal };
+    }
+
+    // Clave canónica del producto: primero el producto del catálogo (así "con id" y
+    // "solo con nombre" se juntan), luego el id del renglón, luego el nombre normalizado.
+    function rcProductKey(item, maps) {
+        const p = itemProduct(item, maps);
+        if (p && p.id !== undefined && p.id !== null) return 'p:' + String(p.id);
+        const id = String(item.productoId || item.idProducto || '').trim();
+        if (id) return 'p:' + id;
+        return 'n:' + rcNorm(item.nombre || item.productoNombre || item.producto || 'producto sin nombre');
+    }
+
+    function rcBuildLines(items, maps) {
+        return items.map((item, idx) => {
+            const { qty, unit, subtotal } = rcLineQtyCost(item);
+            const name = String(item.nombre || item.productoNombre || item.producto || 'Producto sin nombre').trim() || 'Producto sin nombre';
+            const feat = String(item.caracteristicas || item.color || item.colorRec || '').replace(/^[,\s]+/, '').trim();
+            return {
+                idx, name, feat, key: rcProductKey(item, maps),
+                category: itemCategoryLabel(item, maps),
+                subcategory: itemSubcategoryLabel(item, maps),
+                qty, unit, subtotal, item
+            };
+        });
+    }
+
+    // Aplica los filtros de producto/categoría/subcategoría al RENGLÓN y devuelve el documento
+    // "proyectado" a lo que coincide (o null si ningún renglón coincide).
+    function rcProjectItems(d, f) {
+        const hasProduct = f.productTokens.length > 0, hasCat = !!f.category, hasSub = !!f.subcategory;
+        const all = d.allLines || d.lines || [];
+        if (!hasProduct && !hasCat && !hasSub) return { ...d, allLines: all, projected: false };
+        const matched = all.filter(l => {
+            if (hasProduct) {
+                const hay = rcNorm(`${l.name} ${l.feat}`);
+                if (!f.productTokens.every(t => hay.includes(t))) return false;
+            }
+            if (hasCat) {
+                if (f.category === RC_SIN_CAT ? !!l.category : rcNorm(l.category) !== rcNorm(f.category)) return false;
+            }
+            if (hasSub) {
+                if (f.subcategory === RC_SIN_CAT ? !!l.subcategory : rcNorm(l.subcategory) !== rcNorm(f.subcategory)) return false;
+            }
+            return true;
+        });
+        if (!matched.length) return null;
+        if (matched.length === all.length) return { ...d, allLines: all, projected: false };
+        const sum = matched.reduce((s, l) => s + l.subtotal, 0);
+        const docSum = all.reduce((s, l) => s + l.subtotal, 0);
+        const share = docSum > 0 ? Math.min(1, sum / docSum) : matched.length / all.length;
+        return {
+            ...d,
+            allLines: all,
+            lines: matched,
+            items: matched.map(l => l.item),
+            units: matched.reduce((s, l) => s + l.qty, 0),
+            total: sum,
+            paid: d.paid * share,
+            balance: d.balance * share,
+            categories: rcUnique(matched.map(l => l.category)).sort((a, b) => a.localeCompare(b, 'es')),
+            subcategories: rcUnique(matched.map(l => l.subcategory)).sort((a, b) => a.localeCompare(b, 'es')),
+            projected: true,
+            share,
+            docTotal: d.total
+        };
+    }
+
+    function rcFiltrosActuales() {
+        const f = window._rplusCompraFiltros || {};
+        return {
+            product: f.product || '', category: f.category || '', subcategory: f.subcategory || '',
+            supplier: f.supplier || '', from: f.from || '', to: f.to || ''
+        };
+    }
+
+    // Texto que describe lo que se está viendo (para que encabezados y títulos cambien con el filtro).
+    function rcContextoTexto(f, nDocs, nLineas) {
+        const partes = [];
+        if (f.product) partes.push(`Producto: “${f.product}”`);
+        if (f.category) partes.push(`Categoría: ${f.category === RC_SIN_CAT ? '(sin categoría)' : f.category}`);
+        if (f.subcategory) partes.push(`Subcategoría: ${f.subcategory === RC_SIN_CAT ? '(sin subcategoría)' : f.subcategory}`);
+        if (f.supplier) partes.push(`Proveedor: ${f.supplier}`);
+        if (f.from || f.to) {
+            const fmt = (v) => v ? v.split('-').reverse().join('/') : '…';
+            partes.push(`Periodo: ${fmt(f.from)} – ${fmt(f.to)}`);
+        }
+        const base = partes.length ? partes.join(' · ') : 'Todas las compras';
+        return `${base} — ${nDocs} documento(s), ${nLineas} renglón(es)`;
+    }
+
+    // Aplana los documentos a renglones con todo el contexto de la compra.
+    function rcFlattenLines(rows) {
+        const out = [];
+        rows.forEach(d => (d.lines || []).forEach(l => {
+            const others = (d.allLines || d.lines || []).filter(o => o.key !== l.key);
+            const otherNames = [...new Map(others.map(o => [o.key, o.name])).values()];
+            out.push({
+                ...l,
+                date: d.date, dateText: d.dateText, folio: d.folio, supplier: d.supplier,
+                source: d.source, docType: d.type, status: d.status, consignment: d.consignment, method: d.method,
+                others: otherNames, solo: otherNames.length === 0
+            });
+        }));
+        return out;
+    }
+
+    // Estadísticas del historial (solo renglones realmente recibidos/comprados).
+    function rcHistorialStats(lines) {
+        const ordered = [...lines].sort((a, b) => a.date - b.date);
+        const docs = new Set(ordered.map(l => l.folio));
+        const units = ordered.reduce((s, l) => s + l.qty, 0);
+        const spent = ordered.reduce((s, l) => s + l.subtotal, 0);
+        const withCost = ordered.filter(l => l.unit > 0);
+        const last = ordered[ordered.length - 1] || null;
+        const first = ordered[0] || null;
+        let prev = null;
+        for (let i = ordered.length - 2; i >= 0; i--) { if (last && ordered[i].key === last.key) { prev = ordered[i]; break; } }
+        const days = [...new Set(ordered.map(l => l.date.toDateString()))].map(s => new Date(s)).sort((a, b) => a - b);
+        let avgGap = null;
+        if (days.length > 1) avgGap = Math.round((days[days.length - 1] - days[0]) / 86400000 / (days.length - 1));
+        const porDoc = new Map();
+        ordered.forEach(l => { const k = l.folio; if (!porDoc.has(k)) porDoc.set(k, l.solo); });
+        const solas = [...porDoc.values()].filter(Boolean).length;
+        return {
+            n: docs.size, units, spent,
+            avgCost: units > 0 ? spent / units : 0,
+            lastCost: last ? last.unit : 0,
+            prevCost: prev ? prev.unit : 0,
+            minCost: withCost.length ? Math.min(...withCost.map(l => l.unit)) : 0,
+            maxCost: withCost.length ? Math.max(...withCost.map(l => l.unit)) : 0,
+            first, last,
+            daysSinceLast: last ? Math.max(0, Math.round((Date.now() - last.date.getTime()) / 86400000)) : null,
+            avgGap, solas, juntas: porDoc.size - solas
+        };
+    }
+
+    function rcSparkline(lines) {
+        const pts = [...lines].filter(l => l.unit > 0).sort((a, b) => a.date - b.date);
+        if (pts.length < 2) return '';
+        const w = 280, h = 64, pad = 6;
+        const ys = pts.map(p => p.unit), minY = Math.min(...ys), maxY = Math.max(...ys);
+        const x0 = pts[0].date.getTime(), x1 = pts[pts.length - 1].date.getTime();
+        const X = (t) => x1 === x0 ? w / 2 : pad + ((t - x0) / (x1 - x0)) * (w - pad * 2);
+        const Y = (v) => maxY === minY ? h / 2 : h - pad - ((v - minY) / (maxY - minY)) * (h - pad * 2);
+        const path = pts.map((p, i) => `${i ? 'L' : 'M'}${X(p.date.getTime()).toFixed(1)},${Y(p.unit).toFixed(1)}`).join(' ');
+        const dots = pts.map(p => `<circle cx="${X(p.date.getTime()).toFixed(1)}" cy="${Y(p.unit).toFixed(1)}" r="3" fill="#1e40af"><title>${esc(p.dateText)}: ${money(p.unit)}</title></circle>`).join('');
+        return `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" preserveAspectRatio="none" role="img" aria-label="Evolución del costo unitario"><path d="${path}" fill="none" stroke="#1e40af" stroke-width="2"/>${dots}</svg>`;
+    }
+
+    const rcFmtDelta = (cur, prev) => {
+        if (!(prev > 0) || !(cur > 0)) return '<span style="color:#94a3b8;">–</span>';
+        const pct = ((cur - prev) / prev) * 100;
+        if (Math.abs(pct) < 0.05) return '<span style="color:#64748b;">= igual</span>';
+        const up = pct > 0;
+        return `<span style="font-weight:800;color:${up ? '#dc2626' : '#16a34a'};">${up ? '▲' : '▼'} ${Math.abs(pct).toFixed(1)}%</span>`;
+    };
+
+    // Encabezado de tabla ordenable por clic.
+    const rcTh = (tableId, col, label, tipo = 't', align = 'left', extra = '') =>
+        `<th onclick="_rcSortTable('${tableId}',${col},'${tipo}')" title="Clic para ordenar" style="padding:10px;text-align:${align};cursor:pointer;user-select:none;white-space:nowrap;${extra}">${label} <span class="rc-arrow" style="color:#94a3b8;font-size:10px;"></span></th>`;
+
+    window._rcSortTable = function(tableId, col, tipo) {
+        const t = document.getElementById(tableId);
+        if (!t || !t.tBodies[0]) return;
+        const head = t.tHead.rows[0].cells;
+        const th = head[col];
+        const asc = th.dataset.dir !== 'asc';
+        [...head].forEach(c => { c.dataset.dir = ''; const a = c.querySelector('.rc-arrow'); if (a) a.textContent = ''; });
+        th.dataset.dir = asc ? 'asc' : 'desc';
+        const arrow = th.querySelector('.rc-arrow'); if (arrow) arrow.textContent = asc ? '▲' : '▼';
+        const val = (r) => { const td = r.cells[col]; const v = td && td.dataset.v !== undefined ? td.dataset.v : (td ? td.textContent.trim() : ''); return tipo === 'n' ? (Number(v) || 0) : String(v); };
+        const rows = [...t.tBodies[0].rows];
+        rows.sort((a, b) => {
+            const x = val(a), y = val(b);
+            const c = tipo === 'n' ? (x - y) : String(x).localeCompare(String(y), 'es');
+            return asc ? c : -c;
+        });
+        rows.forEach(r => t.tBodies[0].appendChild(r));
+    };
+
+    // Panel de HISTORIAL (producto / categoría / subcategoría / búsqueda).
+    function rcHistorialHtml(rows, f) {
+        const hayFiltroItem = !!(f.product || f.category || f.subcategory);
+        if (!hayFiltroItem) {
+            return `<div style="background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;border-radius:10px;padding:14px 16px;margin-bottom:20px;font-size:13px;">
+                <b>🔎 Historial por producto o categoría.</b> Escribe un producto en <b>PRODUCTO</b> o elige una <b>CATEGORÍA</b> arriba para ver cuándo lo compraste, a qué costo, con qué proveedor y si fue solo o junto con otros artículos.
+            </div>`;
+        }
+        const all = rcFlattenLines(rows).filter(l => !String(l.status).toLowerCase().includes('cancel'));
+        const recibidas = all.filter(l => l.source === 'compra');
+        const abiertas = all.filter(l => l.source === 'orden' && !String(l.status).toLowerCase().includes('recib'));
+        const claves = rcUnique(all.map(l => l.key));
+        const modo = f.product ? (claves.length === 1 ? 'producto' : 'busqueda') : (f.subcategory ? 'subcategoria' : 'categoria');
+        const nombreUnico = claves.length === 1 && all[0] ? all[0].name : '';
+        const titulo = modo === 'producto' ? `Historial de compra: ${esc(nombreUnico)}`
+            : modo === 'busqueda' ? `Historial de compra: “${esc(f.product)}” (${claves.length} productos)`
+            : modo === 'subcategoria' ? `Historial de la subcategoría: ${esc(f.subcategory === RC_SIN_CAT ? '(sin subcategoría)' : f.subcategory)}`
+            : `Historial de la categoría: ${esc(f.category === RC_SIN_CAT ? '(sin categoría)' : f.category)}`;
+        if (!all.length) {
+            return `<div style="background:white;border:1px solid #e2e8f0;border-radius:10px;padding:22px;margin-bottom:20px;"><h3 style="margin:0 0 6px;font-size:16px;color:#0f172a;">${titulo}</h3><div style="color:#64748b;">No hay compras que coincidan con ese filtro en el periodo y estado elegidos.</div></div>`;
+        }
+        const st = rcHistorialStats(recibidas);
+        const orden = [...all].sort((a, b) => b.date - a.date);
+        // Δ de costo contra la compra anterior del MISMO producto.
+        const prevPorLinea = new Map();
+        const porProducto = new Map();
+        [...recibidas].sort((a, b) => a.date - b.date).forEach(l => {
+            const p = porProducto.get(l.key);
+            prevPorLinea.set(l, p ? p.unit : 0);
+            porProducto.set(l.key, l);
+        });
+        const mostrarProducto = modo !== 'producto';
+        const tid = 'rcHistTabla';
+        const filas = orden.map(l => {
+            const esAbierta = l.source === 'orden' && !String(l.status).toLowerCase().includes('recib');
+            const tipoBadge = esAbierta ? badge('Pedido abierto', '#dbeafe', '#1d4ed8')
+                : (l.consignment ? badge('Consignación', '#ede9fe', '#6d28d9') : badge(l.docType, '#ecfdf5', '#047857'));
+            const forma = l.solo
+                ? badge('Solo', '#dcfce7', '#166534')
+                : `<span title="${esc(l.others.join(' · '))}">${badge(`Junto con ${l.others.length} más`, '#fef3c7', '#92400e')}</span><br><small style="color:#64748b;">${esc(l.others.slice(0, 2).join(', '))}${l.others.length > 2 ? '…' : ''}</small>`;
+            return `<tr style="border-bottom:1px solid #f1f5f9;${esAbierta ? 'background:#f8fafc;' : ''}">
+                <td data-v="${l.date.getTime()}" style="padding:9px 10px;white-space:nowrap;">${esc(l.dateText)}</td>
+                <td data-v="${esc(l.folio)}" style="padding:9px 10px;"><strong>${esc(l.folio)}</strong><br>${tipoBadge}</td>
+                <td data-v="${esc(l.supplier)}" style="padding:9px 10px;">${esc(l.supplier)}</td>
+                ${mostrarProducto ? `<td data-v="${esc(l.name)}" style="padding:9px 10px;font-weight:700;color:#0f172a;">${esc(l.name)}${l.feat ? `<br><small style="font-weight:400;color:#64748b;">${esc(l.feat)}</small>` : ''}</td><td data-v="${esc(l.category)}" style="padding:9px 10px;font-size:12px;color:#475569;">${esc(l.category || '(sin categoría)')}${l.subcategory ? `<br><small>${esc(l.subcategory)}</small>` : ''}</td>` : (l.feat ? `<td data-v="${esc(l.feat)}" style="padding:9px 10px;font-size:12px;color:#475569;">${esc(l.feat)}</td>` : `<td data-v="" style="padding:9px 10px;color:#94a3b8;">–</td>`)}
+                <td data-v="${l.qty}" style="padding:9px 10px;text-align:right;">${l.qty}</td>
+                <td data-v="${l.unit}" style="padding:9px 10px;text-align:right;">${money(l.unit)}</td>
+                <td data-v="${prevPorLinea.get(l) > 0 && l.unit > 0 ? ((l.unit - prevPorLinea.get(l)) / prevPorLinea.get(l)) * 100 : -9999}" style="padding:9px 10px;text-align:right;">${esAbierta ? '<span style="color:#94a3b8;">–</span>' : rcFmtDelta(l.unit, prevPorLinea.get(l))}</td>
+                <td data-v="${l.subtotal}" style="padding:9px 10px;text-align:right;font-weight:800;color:#1e40af;">${money(l.subtotal)}</td>
+                <td data-v="${l.solo ? 0 : l.others.length}" style="padding:9px 10px;font-size:12px;">${forma}</td>
+            </tr>`;
+        }).join('');
+        // Con qué se compra junto (por producto distinto, contado por documento).
+        const juntoMap = new Map();
+        const vistos = new Set();
+        recibidas.forEach(l => l.others.forEach(nm => {
+            const k = `${l.folio}|${nm}`;
+            if (vistos.has(k)) return;
+            vistos.add(k);
+            const r = juntoMap.get(nm) || { nm, veces: 0, ultima: null };
+            r.veces += 1;
+            if (!r.ultima || l.date > r.ultima) r.ultima = l.date;
+            juntoMap.set(nm, r);
+        }));
+        const junto = [...juntoMap.values()].sort((a, b) => b.veces - a.veces || b.ultima - a.ultima).slice(0, 8);
+        const juntoHtml = junto.length
+            ? `<div style="display:grid;gap:6px;">${junto.map(j => `<div style="display:flex;justify-content:space-between;gap:10px;font-size:13px;border-bottom:1px solid #f1f5f9;padding:5px 0;"><span style="color:#0f172a;">${esc(j.nm)}</span><span style="color:#64748b;white-space:nowrap;">${j.veces}× · última ${esc(dateLabel(j.ultima, '-'))}</span></div>`).join('')}</div>`
+            : `<div style="color:#64748b;font-size:13px;">Siempre se compró solo, nunca junto con otros artículos.</div>`;
+        const spark = (modo === 'producto') ? rcSparkline(recibidas) : '';
+        const deltaUlt = st.prevCost > 0 ? rcFmtDelta(st.lastCost, st.prevCost) : '';
+        const tarjetas = [
+            kpi('Veces comprado', st.n, '#0f766e', `${recibidas.length} renglón(es)`),
+            kpi('Piezas compradas', st.units, '#334155', abiertas.length ? `+${abiertas.reduce((s, l) => s + l.qty, 0)} en pedidos abiertos` : ''),
+            kpi('Gasto total', money(st.spent), '#1e40af'),
+            kpi('Costo promedio', money(st.avgCost), '#d97706', st.minCost > 0 ? `mín ${money(st.minCost)} · máx ${money(st.maxCost)}` : ''),
+            kpi('Último costo', money(st.lastCost), '#7c3aed', deltaUlt ? `${deltaUlt} vs. compra anterior` : ''),
+            kpi('Última compra', st.last ? esc(dateLabel(st.last.date, '-')) : '–', '#0891b2', st.daysSinceLast !== null ? (st.daysSinceLast === 0 ? 'hoy' : `hace ${st.daysSinceLast} día(s)`) : ''),
+            kpi('Primera compra', st.first ? esc(dateLabel(st.first.date, '-')) : '–', '#475569', st.avgGap !== null ? `se compra cada ~${st.avgGap} día(s)` : 'una sola compra'),
+            kpi('Forma de compra', `${st.solas} sola(s) / ${st.juntas} junto con otros`, '#92400e', 'por documento de compra')
+        ].join('');
+        const cabeceraProducto = mostrarProducto
+            ? `${rcTh(tid, 3, 'Producto')}${rcTh(tid, 4, 'Categoría')}`
+            : rcTh(tid, 3, 'Característica');
+        const off = mostrarProducto ? 5 : 4;
+        return `<div style="background:white;border:1px solid #e2e8f0;border-radius:10px;padding:18px;margin-bottom:20px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:6px;">
+                <h3 style="margin:0;font-size:17px;color:#0f172a;">📜 ${titulo}</h3>
+                <button onclick="exportarHistorialCompras()" style="padding:9px 16px;background:#16a34a;color:white;border:none;border-radius:7px;cursor:pointer;font-weight:bold;">Exportar historial CSV</button>
+            </div>
+            <p style="margin:0 0 14px;font-size:12px;color:#64748b;">Solo cuentan las compras ya recibidas para costos y totales; los pedidos abiertos aparecen en gris, sin afectar los promedios. Cada columna se ordena con un clic.</p>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px;">${tarjetas}</div>
+            ${spark ? `<div style="margin-bottom:16px;"><div style="font-size:11px;font-weight:900;color:#64748b;text-transform:uppercase;margin-bottom:4px;">Evolución del costo unitario</div>${spark}</div>` : ''}
+            <div style="overflow-x:auto;"><table id="${tid}" style="width:100%;border-collapse:collapse;font-size:13px;min-width:${mostrarProducto ? 1050 : 880}px;">
+                <thead><tr style="background:#f8fafc;color:#334155;">${rcTh(tid, 0, 'Fecha')}${rcTh(tid, 1, 'Folio / tipo')}${rcTh(tid, 2, 'Proveedor')}${cabeceraProducto}${rcTh(tid, off, 'Cant.', 'n', 'right')}${rcTh(tid, off + 1, 'Costo unit.', 'n', 'right')}${rcTh(tid, off + 2, 'Δ vs. anterior', 'n', 'right')}${rcTh(tid, off + 3, 'Subtotal', 'n', 'right')}${rcTh(tid, off + 4, '¿Solo o junto?', 'n')}</tr></thead>
+                <tbody>${filas}</tbody></table></div>
+            <div style="margin-top:16px;padding-top:14px;border-top:1px dashed #cbd5e1;">
+                <div style="font-size:12px;font-weight:900;color:#334155;text-transform:uppercase;margin-bottom:8px;">Lo que se compró junto con ${modo === 'producto' ? 'este producto' : 'esta selección'}</div>
+                ${juntoHtml}
+            </div>
+        </div>`;
+    }
+
+    window.exportarHistorialCompras = function() {
+        const rows = filteredPurchases().filter(d => !String(d.status).toLowerCase().includes('cancel'));
+        const lines = rcFlattenLines(rows).sort((a, b) => b.date - a.date);
+        const prevPorLinea = new Map(), porProducto = new Map();
+        [...lines].filter(l => l.source === 'compra').sort((a, b) => a.date - b.date).forEach(l => {
+            const p = porProducto.get(l.key);
+            prevPorLinea.set(l, p ? p.unit : 0);
+            porProducto.set(l.key, l);
+        });
+        const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+        let csv = 'Fecha,Folio,Tipo,Estado,Proveedor,Producto,Caracteristicas,Categoria,Subcategoria,Cantidad,CostoUnitario,VariacionVsAnteriorPct,Subtotal,FormaDeCompra,OtrosArticulosEnLaCompra,Consignacion\n';
+        lines.forEach(l => {
+            const pv = prevPorLinea.get(l);
+            const var_ = pv > 0 && l.unit > 0 ? (((l.unit - pv) / pv) * 100).toFixed(1) : '';
+            csv += [q(l.dateText), q(l.folio), q(l.docType), q(l.status), q(l.supplier), q(l.name), q(l.feat), q(l.category), q(l.subcategory), l.qty, l.unit.toFixed(2), var_, l.subtotal.toFixed(2), q(l.solo ? 'Solo' : 'Junto con otros'), q(l.others.join(' | ')), q(l.consignment ? 'Si' : 'No')].join(',') + '\n';
+        });
+        downloadCsv('historial_compras', csv);
+    };
+
+    // Filtros rápidos de periodo (zona horaria de México, nunca toISOString()).
+    function rcHoyMX() {
+        return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Mexico_City', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    }
+    window._rcPeriodo = function(tipo) {
+        const hoy = rcHoyMX();
+        const [y, m] = hoy.split('-').map(Number);
+        const resta = (dias) => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Mexico_City', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(Date.now() - dias * 86400000));
+        let desde = '', hasta = '';
+        if (tipo === 'mes') { desde = `${y}-${String(m).padStart(2, '0')}-01`; hasta = hoy; }
+        else if (tipo === '30') { desde = resta(30); hasta = hoy; }
+        else if (tipo === '90') { desde = resta(90); hasta = hoy; }
+        else if (tipo === 'anio') { desde = `${y}-01-01`; hasta = hoy; }
+        const d = document.getElementById('rcFechaDesde'), h = document.getElementById('rcFechaHasta');
+        if (d) d.value = desde;
+        if (h) h.value = hasta;
+        window.renderReporteCompras();
+    };
+    window._rcLimpiarFiltros = function() {
+        ['rcProveedor', 'rcProducto', 'rcProveedorFiltro', 'rcConsignacion', 'rcCategoria', 'rcSubcategoria', 'rcFechaDesde', 'rcFechaHasta'].forEach(id => {
+            const el = document.getElementById(id); if (el) el.value = '';
+        });
+        const t = document.getElementById('rcTipo'); if (t) t.value = 'todos';
+        const e = document.getElementById('rcEstado'); if (e) e.value = 'operativas';
+        const o = document.getElementById('rcOrden'); if (o) o.value = 'fecha_desc';
+        window._rplusCompraFiltros = {};
+        window.renderReporteCompras();
+    };
+
     function purchaseItems(doc) {
         const items = doc.articulos || doc.items || doc.productos || [];
         if (Array.isArray(items) && items.length) return items;
@@ -738,43 +1093,34 @@
     // Detalle de compras por producto: aplana los articulos de cada compra
     // (ya filtrada por el reporte) y los agrupa por producto para poder ver
     // el historial de precios pagados, fechas y unidades por producto.
+    // Detalle de compras por producto: agrupa los renglones (ya filtrados por el reporte) por
+    // producto canónico para ver historial de costos, fechas, unidades y si se compró solo o junto con otros.
     function buildProductPurchaseDetail(purchases) {
         const map = new Map();
         purchases.forEach(d => {
-            (d.items || []).forEach(item => {
-                const qty = Number(item.cantidadRec ?? item.cantidad ?? item.cant ?? 1) || 1;
-                const subtotalRaw = Number(item.subtotal || 0) || 0;
-                let costo = Number(item.costo ?? item.costoUnitario ?? item.precioCompra ?? 0) || 0;
-                if (costo <= 0 && subtotalRaw > 0 && qty > 0) costo = subtotalRaw / qty;
-                const subtotal = subtotalRaw > 0 ? subtotalRaw : qty * costo;
-                const name = String(item.nombre || item.productoNombre || item.producto || 'Producto sin nombre').trim() || 'Producto sin nombre';
-                const idKey = String(item.productoId || item.idProducto || item.id || '').trim();
-                const key = idKey || name.toLowerCase();
-                const row = map.get(key) || { key, name, units: 0, totalSpent: 0, purchases: [], minCost: Infinity, maxCost: -Infinity };
-                row.units += qty;
-                row.totalSpent += subtotal;
-                const unitCost = costo > 0 ? costo : (qty > 0 ? subtotal / qty : 0);
-                if (unitCost > 0) {
-                    row.minCost = Math.min(row.minCost, unitCost);
-                    row.maxCost = Math.max(row.maxCost, unitCost);
+            (d.lines || []).forEach(l => {
+                const others = [...new Map((d.allLines || d.lines || []).filter(o => o.key !== l.key).map(o => [o.key, o.name])).values()];
+                const row = map.get(l.key) || { key: l.key, name: l.name, category: l.category, units: 0, totalSpent: 0, purchases: [], minCost: Infinity, maxCost: -Infinity, soloCount: 0 };
+                row.units += l.qty;
+                row.totalSpent += l.subtotal;
+                if (l.unit > 0) {
+                    row.minCost = Math.min(row.minCost, l.unit);
+                    row.maxCost = Math.max(row.maxCost, l.unit);
                 }
+                if (!others.length) row.soloCount += 1;
                 row.purchases.push({
-                    date: d.date,
-                    dateText: d.dateText,
-                    folio: d.folio,
-                    supplier: d.supplier,
-                    qty,
-                    costo: unitCost,
-                    subtotal,
-                    consignment: d.consignment
+                    date: d.date, dateText: d.dateText, folio: d.folio, supplier: d.supplier,
+                    qty: l.qty, costo: l.unit, subtotal: l.subtotal, consignment: d.consignment,
+                    feat: l.feat, others
                 });
-                map.set(key, row);
+                map.set(l.key, row);
             });
         });
         return [...map.values()].map(r => {
             r.purchases.sort((a, b) => b.date - a.date);
             r.avgCost = r.units > 0 ? r.totalSpent / r.units : 0;
             r.lastPurchase = r.purchases[0] || null;
+            r.name = (r.lastPurchase && r.name) || r.name;
             if (r.minCost === Infinity) r.minCost = 0;
             if (r.maxCost === -Infinity) r.maxCost = 0;
             return r;
@@ -784,33 +1130,44 @@
     function renderProductoDetalleHtml(productRows) {
         if (!productRows.length) return `<div style="padding:34px;text-align:center;color:#64748b;background:#f8fafc;border:1px dashed #cbd5e1;border-radius:10px;">No hay compras para mostrar con los filtros actuales.</div>`;
         return `<div id="rcpListaProductos" style="display:grid;gap:8px;">${productRows.map(r => {
-            const purchaseRows = r.purchases.map(p => `<tr>
-                <td style="padding:7px 10px;border-bottom:1px solid #f1f5f9;">${esc(p.dateText)}</td>
+            const purchaseRows = r.purchases.map((p, i) => {
+                const prev = r.purchases[i + 1];
+                const forma = p.others.length
+                    ? `<span title="${esc(p.others.join(' · '))}">${badge(`Junto con ${p.others.length} más`, '#fef3c7', '#92400e')}</span>`
+                    : badge('Solo', '#dcfce7', '#166534');
+                return `<tr>
+                <td style="padding:7px 10px;border-bottom:1px solid #f1f5f9;white-space:nowrap;">${esc(p.dateText)}</td>
                 <td style="padding:7px 10px;border-bottom:1px solid #f1f5f9;">${esc(p.folio)}</td>
                 <td style="padding:7px 10px;border-bottom:1px solid #f1f5f9;">${esc(p.supplier)}</td>
+                <td style="padding:7px 10px;border-bottom:1px solid #f1f5f9;font-size:12px;color:#475569;">${p.feat ? esc(p.feat) : '–'}</td>
                 <td style="padding:7px 10px;border-bottom:1px solid #f1f5f9;text-align:right;">${p.qty}</td>
                 <td style="padding:7px 10px;border-bottom:1px solid #f1f5f9;text-align:right;">${money(p.costo)}</td>
+                <td style="padding:7px 10px;border-bottom:1px solid #f1f5f9;text-align:right;">${prev ? rcFmtDelta(p.costo, prev.costo) : '<span style="color:#94a3b8;">–</span>'}</td>
                 <td style="padding:7px 10px;border-bottom:1px solid #f1f5f9;text-align:right;">${money(p.subtotal)}</td>
-                <td style="padding:7px 10px;border-bottom:1px solid #f1f5f9;">${p.consignment ? badge('Consignacion', '#ede9fe', '#7c3aed') : ''}</td>
-            </tr>`).join('');
-            return `<details data-nombre="${esc(r.name.toLowerCase())}" style="background:white;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;">
+                <td style="padding:7px 10px;border-bottom:1px solid #f1f5f9;">${forma}${p.consignment ? ' ' + badge('Consignacion', '#ede9fe', '#7c3aed') : ''}</td>
+            </tr>`;
+            }).join('');
+            const ult = r.lastPurchase ? `última ${esc(r.lastPurchase.dateText)}` : '';
+            return `<details data-nombre="${esc(rcNorm(r.name))}" style="background:white;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;">
                 <summary style="cursor:pointer;padding:12px 16px;display:grid;grid-template-columns:minmax(160px,2fr) repeat(4,minmax(90px,1fr));gap:10px;align-items:center;list-style:none;">
-                    <span style="font-weight:900;color:#0f172a;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(r.name)}</span>
-                    <span style="font-size:12px;color:#64748b;">${r.units} pza(s) &middot; ${r.purchases.length} compra(s)</span>
+                    <span style="font-weight:900;color:#0f172a;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(r.name)}${r.category ? `<br><small style="font-weight:600;color:#94a3b8;">${esc(r.category)}</small>` : ''}</span>
+                    <span style="font-size:12px;color:#64748b;">${r.units} pza(s) &middot; ${r.purchases.length} compra(s)<br>${ult}</span>
                     <span style="font-size:13px;font-weight:800;color:#0f766e;">${money(r.avgCost)} prom.</span>
                     <span style="font-size:13px;color:#334155;">${money(r.minCost)} - ${money(r.maxCost)}</span>
                     <span style="font-size:13px;font-weight:800;color:#1e40af;">${money(r.totalSpent)}</span>
                 </summary>
                 <div style="overflow-x:auto;border-top:1px solid #e2e8f0;">
-                    <table style="width:100%;border-collapse:collapse;font-size:12.5px;">
+                    <table style="width:100%;border-collapse:collapse;font-size:12.5px;min-width:820px;">
                         <thead><tr style="background:#f8fafc;">
                             <th style="text-align:left;padding:7px 10px;">Fecha</th>
                             <th style="text-align:left;padding:7px 10px;">Folio</th>
                             <th style="text-align:left;padding:7px 10px;">Proveedor</th>
+                            <th style="text-align:left;padding:7px 10px;">Característica</th>
                             <th style="text-align:right;padding:7px 10px;">Unidades</th>
                             <th style="text-align:right;padding:7px 10px;">Costo unitario</th>
+                            <th style="text-align:right;padding:7px 10px;">Δ vs. anterior</th>
                             <th style="text-align:right;padding:7px 10px;">Subtotal</th>
-                            <th style="text-align:left;padding:7px 10px;"></th>
+                            <th style="text-align:left;padding:7px 10px;">¿Solo o junto?</th>
                         </tr></thead>
                         <tbody>${purchaseRows}</tbody>
                     </table>
@@ -820,20 +1177,21 @@
     }
 
     window.filtrarDetalleProductoCompras = function(q) {
-        const query = String(q || '').trim().toLowerCase();
+        const query = rcNorm(q);
         document.querySelectorAll('#rcpListaProductos > details').forEach(det => {
             const name = det.getAttribute('data-nombre') || '';
-            det.style.display = !query || name.includes(query) ? '' : 'none';
+            det.style.display = !query || query.split(' ').every(t => name.includes(t)) ? '' : 'none';
         });
     };
 
     window.exportarDetalleProductoCompras = function() {
         const rows = filteredPurchases().filter(d => d.source === 'compra' && !String(d.status).toLowerCase().includes('cancel'));
         const productRows = buildProductPurchaseDetail(rows);
-        let csv = 'Producto,Fecha,Folio,Proveedor,Unidades,CostoUnitario,Subtotal,Consignacion\n';
+        const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+        let csv = 'Producto,Categoria,Fecha,Folio,Proveedor,Caracteristicas,Unidades,CostoUnitario,Subtotal,FormaDeCompra,Consignacion\n';
         productRows.forEach(r => {
             r.purchases.forEach(p => {
-                csv += `"${r.name}","${p.dateText}","${p.folio}","${p.supplier}",${p.qty},${p.costo.toFixed(2)},${p.subtotal.toFixed(2)},"${p.consignment ? 'Si' : 'No'}"\n`;
+                csv += `${q(r.name)},${q(r.category)},${q(p.dateText)},${q(p.folio)},${q(p.supplier)},${q(p.feat)},${p.qty},${p.costo.toFixed(2)},${p.subtotal.toFixed(2)},${q(p.others.length ? 'Junto con otros' : 'Solo')},${q(p.consignment ? 'Si' : 'No')}\n`;
             });
         });
         downloadCsv('reporte_compras_por_producto', csv);
@@ -1000,7 +1358,11 @@
             }
         }
 
+        const _lines = rcBuildLines(items, providerMaps);
         return {
+            lines: _lines,
+            allLines: _lines,
+            docTotal: total,
             source,
             folio: doc.folio || doc.id || '-',
             date,
@@ -1026,22 +1388,25 @@
     }
 
     function filteredPurchases() {
-        const q = String(document.getElementById('rcProveedor')?.value || '').trim().toLowerCase();
+        const q = String(document.getElementById('rcProveedor')?.value || '').trim();
         const supplier = document.getElementById('rcProveedorFiltro')?.value || '';
         const from = document.getElementById('rcFechaDesde')?.value || '';
         const to = document.getElementById('rcFechaHasta')?.value || '';
         const category = document.getElementById('rcCategoria')?.value || '';
         const subcategory = document.getElementById('rcSubcategoria')?.value || '';
+        const product = String(document.getElementById('rcProducto')?.value || '').trim();
         const type = document.getElementById('rcTipo')?.value || 'todos';
         const status = document.getElementById('rcEstado')?.value || 'operativas';
         const order = document.getElementById('rcOrden')?.value || 'fecha_desc';
         const consignacion = document.getElementById('rcConsignacion')?.value || '';
-        window._rplusCompraFiltros = { q, supplier, from, to, category, subcategory, type, status, order, consignacion };
+        window._rplusCompraFiltros = { q, supplier, from, to, category, subcategory, product, type, status, order, consignacion };
         const fromD = from ? (window.fechaInicioDiaMX ? window.fechaInicioDiaMX(from) : new Date(from + 'T00:00:00')) : null;
         const toD = to ? (window.fechaFinDiaMX ? window.fechaFinDiaMX(to) : new Date(to + 'T23:59:59')) : null;
         const providerMaps = productProviderMaps();
         const ocMap = ordersById();
         const consigFolioMap = consigFolioMapFrom(consigResumenSeguro());
+        // Filtros por RENGLÓN (producto / categoría / subcategoría): ver rcProjectItems.
+        const itemFilter = { productTokens: rcNorm(product).split(' ').filter(Boolean), category, subcategory };
         // Deduplicacion OC <-> Recepcion: al recibir una OC (confirmarRecepcionOC
         // en compras.js), la OC NO se borra ni se cierra: se queda en
         // ordenesCompra (estado Recibida/Recibida Parcial, con su
@@ -1061,12 +1426,10 @@
             ...arr('compras').map(c => normalizePurchase(c, 'compra', providerMaps, ocMap, consigFolioMap))
         ].filter(d => d.date instanceof Date && !isNaN(d.date.getTime()) && d.date.getFullYear() >= 1990)
             .filter(d => !supplier || supplierKey(d.supplier) === supplierKey(supplier))
-            .filter(d => !category || d.categories.some(c => supplierKey(c) === supplierKey(category)))
-            .filter(d => !subcategory || d.subcategories.some(s => supplierKey(s) === supplierKey(subcategory)))
             .filter(d => !fromD || d.date >= fromD)
             .filter(d => !toD || d.date <= toD)
             .filter(d => !consignacion ? true : (consignacion === 'sin' ? !d.consignment : d.consignment))
-            .filter(d => !q || `${d.supplier} ${d.folio} ${d.status} ${d.categories.join(' ')} ${d.subcategories.join(' ')} ${d.items.map(a => a.nombre || a.productoNombre || '').join(' ')}`.toLowerCase().includes(q))
+            .filter(d => !q || rcNorm(`${d.supplier} ${d.folio} ${d.status} ${d.categories.join(' ')} ${d.subcategories.join(' ')} ${d.items.map(a => `${a.nombre || a.productoNombre || ''} ${a.caracteristicas || ''}`).join(' ')}`).includes(rcNorm(q)))
             .filter(d => {
                 if (type === 'todos') return true;
                 if (type === 'orden') return d.source === 'orden';
@@ -1085,6 +1448,8 @@
                 if (status === 'recibidas') return !canceled && received;
                 return !canceled;
             })
+            .map(d => rcProjectItems(d, itemFilter))
+            .filter(Boolean)
             .sort((a, b) => {
                 if (order === 'fecha_asc') return a.date - b.date;
                 if (order === 'total_desc') return b.total - a.total;
@@ -1095,12 +1460,45 @@
             });
     }
 
+    // Barra de filtros del reporte de compras. Todos los selectores aplican al cambiar;
+    // el producto aplica con Enter o al elegir de la lista.
+    function rcFiltrosHtml(o) {
+        const lbl = (t) => `<label style="font-size:11px;font-weight:800;color:#475569;display:block;margin-bottom:5px;">${t}</label>`;
+        const inp = 'width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;';
+        const sel = 'width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:6px;';
+        const chip = (txt, arg) => `<button type="button" onclick="_rcPeriodo('${arg}')" style="padding:6px 12px;background:#f1f5f9;border:1px solid #cbd5e1;border-radius:999px;font-size:12px;font-weight:700;color:#334155;cursor:pointer;">${txt}</button>`;
+        const st = o.state || {};
+        const abierto = (st.type && st.type !== 'todos') || (st.status && st.status !== 'operativas') || (st.order && st.order !== 'fecha_desc') || st.consignacion;
+        return `<div style="background:white;border:1px solid #e2e8f0;padding:16px;border-radius:10px;margin-bottom:18px;display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;align-items:end;">
+            <div style="grid-column:span 2;">${lbl('PRODUCTO (historial)')}<input type="search" id="rcProducto" list="rcProductosLista" value="${esc(o.product)}" placeholder="Escribe o elige un producto…" onchange="renderReporteCompras()" onkeydown="if(event.key==='Enter')renderReporteCompras()" style="${inp}"><datalist id="rcProductosLista">${o.productOptions}</datalist></div>
+            <div>${lbl('CATEGORIA')}<select id="rcCategoria" onchange="document.getElementById('rcSubcategoria').value='';renderReporteCompras()" style="${sel}">${o.categorySelect}</select></div>
+            <div>${lbl('SUBCATEGORIA')}<select id="rcSubcategoria" onchange="renderReporteCompras()" style="${sel}">${o.subcategorySelect}</select></div>
+            <div>${lbl('PROVEEDOR')}<select id="rcProveedorFiltro" onchange="renderReporteCompras()" style="${sel}">${o.supplierSelect}</select></div>
+            <div>${lbl('DESDE')}<input type="date" id="rcFechaDesde" value="${esc(o.from)}" onchange="renderReporteCompras()" style="${inp}"></div>
+            <div>${lbl('HASTA')}<input type="date" id="rcFechaHasta" value="${esc(o.to)}" onchange="renderReporteCompras()" style="${inp}"></div>
+            <div style="grid-column:span 2;">${lbl('BUSCAR EN DOCUMENTOS')}<input type="search" id="rcProveedor" value="${esc(o.q)}" placeholder="Folio, proveedor, estado o texto libre" onchange="renderReporteCompras()" onkeydown="if(event.key==='Enter')renderReporteCompras()" style="${inp}"></div>
+            <div style="display:flex;gap:8px;"><button onclick="renderReporteCompras()" style="flex:1;padding:10px 14px;background:#0f172a;color:white;border:none;border-radius:7px;cursor:pointer;font-weight:bold;">Filtrar</button><button onclick="_rcLimpiarFiltros()" style="padding:10px 14px;background:white;color:#334155;border:1px solid #cbd5e1;border-radius:7px;cursor:pointer;font-weight:bold;">Limpiar</button></div>
+            <div style="grid-column:1/-1;display:flex;gap:8px;flex-wrap:wrap;align-items:center;"><span style="font-size:11px;font-weight:800;color:#64748b;text-transform:uppercase;">Periodo rápido:</span>${chip('Este mes', 'mes')}${chip('Últimos 30 días', '30')}${chip('Últimos 90 días', '90')}${chip('Este año', 'anio')}${chip('Todo', 'todo')}</div>
+            <details ${abierto ? 'open' : ''} style="grid-column:1/-1;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px;"><summary style="cursor:pointer;font-size:12px;font-weight:900;color:#334155;text-transform:uppercase;">Más filtros</summary><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;align-items:end;margin-top:12px;">
+                <div>${lbl('CONSIGNACION')}<select id="rcConsignacion" onchange="renderReporteCompras()" style="${sel}"><option value="">Con y sin consignacion</option><option value="sin">Solo compra propia</option><option value="solo">Solo consignacion</option></select></div>
+                <div>${lbl('TIPO')}<select id="rcTipo" onchange="renderReporteCompras()" style="${sel}"><option value="todos">Todos</option><option value="compra">Compras/recepciones</option><option value="orden">Ordenes</option><option value="consignacion">Consignacion</option><option value="credito">Credito proveedor</option><option value="contado">Contado/debito</option></select></div>
+                <div>${lbl('ESTADO')}<select id="rcEstado" onchange="renderReporteCompras()" style="${sel}"><option value="operativas">Operativas</option><option value="todas">Todas</option><option value="pendientes">Pendientes</option><option value="recibidas">Recibidas</option><option value="canceladas">Canceladas</option></select></div>
+                <div>${lbl('ORDEN')}<select id="rcOrden" onchange="renderReporteCompras()" style="${sel}"><option value="fecha_desc">Mas recientes</option><option value="fecha_asc">Mas antiguas</option><option value="total_desc">Mayor importe</option><option value="total_asc">Menor importe</option><option value="saldo_desc">Mayor saldo</option><option value="proveedor">Proveedor A-Z</option></select></div>
+            </div></details>
+        </div>`;
+    }
+
     window.renderReporteCompras = function() {
         const app = reportTarget('reporteComprasApp', 'reporte-compras');
         if (!app) return;
         const rows = filteredPurchases();
         const operationalRows = rows.filter(d => !String(d.status).toLowerCase().includes('cancel'));
         const real = operationalRows.filter(d => d.source === 'compra');
+        // Contexto de lo que se está viendo (los encabezados cambian con los filtros).
+        const rcF = rcFiltrosActuales();
+        const rcFiltroItem = !!(rcF.product || rcF.category || rcF.subcategory);
+        const rcCtxTxt = rcContextoTexto(rcF, rows.length, rows.reduce((sum, d) => sum + (d.lines || []).length, 0));
+        const rcHayProyeccion = rows.some(d => d.projected);
         const openOrders = operationalRows.filter(d => d.source === 'orden' && !String(d.status).toLowerCase().includes('recib'));
         const receivedTotal = real.reduce((s, d) => s + d.total, 0);
         const pending = operationalRows.reduce((s, d) => s + d.balance, 0);
@@ -1131,11 +1529,10 @@
         const stockByCat = categoryStockMap();
         const soldByCat = categorySalesUnits(coverageWindowDays);
         const purchasedByCat = new Map();
-        real.forEach(d => {
-            const cats = d.categories.length ? d.categories : ['Sin categoria'];
-            const per = d.units / cats.length;
-            cats.forEach(cat => purchasedByCat.set(cat, (purchasedByCat.get(cat) || 0) + per));
-        });
+        real.forEach(d => (d.lines || []).forEach(l => {
+            const cat = l.category || 'Sin categoria';
+            purchasedByCat.set(cat, (purchasedByCat.get(cat) || 0) + l.qty);
+        }));
         const coverageRows = [...new Set([...stockByCat.keys(), ...soldByCat.keys(), ...purchasedByCat.keys()])]
             .map(cat => {
                 const stock = stockByCat.get(cat) || 0;
@@ -1147,6 +1544,8 @@
                 return { cat, stock, sold, purchased, coverageDays, rotation };
             })
             .filter(r => r.stock > 0.01 || r.sold > 0.01 || r.purchased > 0.01)
+            // Con filtro de producto/categoría/subcategoría la cobertura solo muestra las categorías de lo filtrado.
+            .filter(r => !rcFiltroItem || purchasedByCat.has(r.cat))
             .sort((a, b) => (a.coverageDays === null ? Infinity : a.coverageDays) - (b.coverageDays === null ? Infinity : b.coverageDays))
             .slice(0, 12);
         const coverageTable = coverageRows.length ? `<table style="width:100%;border-collapse:collapse;font-size:13px;"><thead><tr style="background:#f8fafc;color:#334155;text-align:left;"><th style="padding:10px;">Categoria</th><th style="padding:10px;text-align:right;">Stock actual</th><th style="padding:10px;text-align:right;">Vendido (90d)</th><th style="padding:10px;text-align:right;">Comprado (90d)</th><th style="padding:10px;text-align:right;">Cobertura</th><th style="padding:10px;text-align:right;">Desplazamiento</th></tr></thead><tbody>${coverageRows.map(r => {
@@ -1199,7 +1598,13 @@
         ];
         const supplierSelectCompras = supplierOptions(compraFilterState.supplier || '', allPurchaseRows.map(d => d.supplier));
         const purchaseCategoryOptions = rowsForCategoryOptions(allPurchaseRows, compraFilterState.category || '');
-        const categorySelectCompras = optionList(compraFilterState.category || '', purchaseCategoryOptions.categories, 'Todas');
+        let categorySelectCompras = optionList(compraFilterState.category === RC_SIN_CAT ? '' : (compraFilterState.category || ''), purchaseCategoryOptions.categories, 'Todas');
+        if (allPurchaseRows.some(r => (r.lines || []).some(l => !l.category))) {
+            categorySelectCompras = categorySelectCompras.replace('</option>', `</option><option value="${RC_SIN_CAT}" ${compraFilterState.category === RC_SIN_CAT ? 'selected' : ''}>(Sin categoría)</option>`);
+        }
+        const rcProductNames = [...new Map(allPurchaseRows.flatMap(r => (r.lines || []).map(l => [rcNorm(l.name), l.name]))).values()]
+            .sort((a, b) => a.localeCompare(b, 'es')).slice(0, 1200);
+        const rcProductOptions = rcProductNames.map(n => `<option value="${esc(n)}"></option>`).join('');
         const subcategorySelectCompras = optionList(compraFilterState.subcategory || '', purchaseCategoryOptions.subcategories, 'Todas');
         const compraChips = activeFilterChips(compraFilterState, [
             { key: 'q', id: 'rcProveedor', label: 'Buscar' },
@@ -1207,12 +1612,13 @@
             { key: 'to', id: 'rcFechaHasta', label: 'Hasta' },
             { key: 'supplier', id: 'rcProveedorFiltro', label: 'Proveedor' },
             { key: 'consignacion', id: 'rcConsignacion', label: 'Consignacion', options: { sin: 'Solo compra propia', solo: 'Solo consignacion' } },
-            { key: 'category', id: 'rcCategoria', label: 'Categoria' },
+            { key: 'product', id: 'rcProducto', label: 'Producto' },
+            { key: 'category', id: 'rcCategoria', label: 'Categoria', options: { [RC_SIN_CAT]: '(Sin categoría)' } },
             { key: 'subcategory', id: 'rcSubcategoria', label: 'Subcategoria' },
             { key: 'type', id: 'rcTipo', label: 'Tipo', options: { compra: 'Compras/recepciones', orden: 'Ordenes', consignacion: 'Consignacion', credito: 'Credito proveedor', contado: 'Contado/debito' } }
         ], 'renderReporteCompras');
 
-        const table = rows.length ? `<table style="width:100%;border-collapse:collapse;min-width:1180px;"><thead><tr style="background:#f8fafc;color:#334155;text-align:left;"><th style="padding:12px;">Folio</th><th style="padding:12px;">Fecha</th><th style="padding:12px;">Proveedor</th><th style="padding:12px;">Articulos</th><th style="padding:12px;text-align:center;">Pzas</th><th style="padding:12px;text-align:right;">Total / Pagado</th><th style="padding:12px;text-align:right;">Saldo</th><th style="padding:12px;">Estado</th><th style="padding:12px;">Tiempos</th></tr></thead><tbody>${rows.map(d => {
+        const table = rows.length ? `<table id="rcTablaDocs" style="width:100%;border-collapse:collapse;min-width:1280px;"><thead><tr style="background:#f8fafc;color:#334155;text-align:left;">${rcTh('rcTablaDocs', 0, 'Folio', 't', 'left', 'padding:12px;')}${rcTh('rcTablaDocs', 1, 'Fecha', 'n', 'left', 'padding:12px;')}${rcTh('rcTablaDocs', 2, 'Proveedor', 't', 'left', 'padding:12px;')}<th style="padding:12px;">${rcFiltroItem ? 'Artículos filtrados' : 'Articulos'}</th>${rcTh('rcTablaDocs', 4, '¿Solo o mixta?', 'n', 'left', 'padding:12px;')}${rcTh('rcTablaDocs', 5, 'Pzas', 'n', 'center', 'padding:12px;')}${rcTh('rcTablaDocs', 6, 'Total / Pagado', 'n', 'right', 'padding:12px;')}${rcTh('rcTablaDocs', 7, 'Saldo', 'n', 'right', 'padding:12px;')}${rcTh('rcTablaDocs', 8, 'Estado', 't', 'left', 'padding:12px;')}<th style="padding:12px;">Tiempos</th></tr></thead><tbody>${rows.map(d => {
             const items = d.items.length ? d.items.slice(0, 3).map(a => `${a.cantidadRec ?? a.cantidad ?? 1}x ${esc(a.nombre || a.productoNombre || a.producto || '-')}`).join('<br>') : '<span style="color:#94a3b8;">Sin detalle</span>';
             const type = d.consignment ? badge('Consignacion', '#ede9fe', '#6d28d9') : badge(d.type, d.source === 'orden' ? '#dbeafe' : '#ecfdf5', d.source === 'orden' ? '#1d4ed8' : '#047857');
             const sLower = String(d.status).toLowerCase();
@@ -1236,23 +1642,30 @@
                     saldoCell += `<br><small style="color:#0f766e;font-weight:600;">Anticipo disp.: ${money(cr.anticiposDisponibles)}</small>`;
                 }
             }
-            return `<tr style="border-bottom:1px solid #e2e8f0;"><td style="padding:12px;vertical-align:top;"><strong>${esc(d.folio)}</strong><br>${type}</td><td style="padding:12px;vertical-align:top;white-space:nowrap;">${esc(d.dateText)}</td><td style="padding:12px;vertical-align:top;"><strong>${esc(d.supplier)}</strong><br><small style="color:#64748b;">${esc(d.method || '-')}</small></td><td style="padding:12px;vertical-align:top;font-size:12px;">${items}${d.items.length > 3 ? `<br><small style="color:#64748b;">+${d.items.length - 3} mas</small>` : ''}</td><td style="padding:12px;vertical-align:top;text-align:center;font-weight:900;">${d.units}</td><td style="padding:12px;vertical-align:top;text-align:right;"><strong style="color:#1e40af;">${money(d.total)}</strong><br><small style="color:#64748b;">Pagado: ${money(d.paid)}</small></td><td style="padding:12px;vertical-align:top;text-align:right;color:${d.balance > 0 ? '#dc2626' : '#64748b'};font-weight:900;">${saldoCell}</td><td style="padding:12px;vertical-align:top;">${statusBadge}</td><td style="padding:12px;vertical-align:top;font-size:12px;">${tiempoTxt}</td></tr>`;
+            const _tipos = new Set((d.allLines || d.lines || []).map(l => l.key));
+            const _formaDoc = _tipos.size <= 1
+                ? badge('Solo 1 artículo', '#dcfce7', '#166534')
+                : badge(`Mixta: ${_tipos.size} artículos`, '#fef3c7', '#92400e');
+            const _notaProy = d.projected ? `<br><small style="color:#7c3aed;font-weight:700;">filtrado: ${d.lines.length} de ${(d.allLines || []).length} renglón(es) · documento completo ${money(d.docTotal)}</small>` : '';
+            return `<tr style="border-bottom:1px solid #e2e8f0;"><td data-v="${esc(d.folio)}" style="padding:12px;vertical-align:top;"><strong>${esc(d.folio)}</strong><br>${type}</td><td data-v="${d.date.getTime()}" style="padding:12px;vertical-align:top;white-space:nowrap;">${esc(d.dateText)}</td><td data-v="${esc(d.supplier)}" style="padding:12px;vertical-align:top;"><strong>${esc(d.supplier)}</strong><br><small style="color:#64748b;">${esc(d.method || '-')}</small></td><td style="padding:12px;vertical-align:top;font-size:12px;">${items}${d.items.length > 3 ? `<br><small style="color:#64748b;">+${d.items.length - 3} mas</small>` : ''}${_notaProy}</td><td data-v="${_tipos.size}" style="padding:12px;vertical-align:top;font-size:12px;">${_formaDoc}</td><td data-v="${d.units}" style="padding:12px;vertical-align:top;text-align:center;font-weight:900;">${d.units}</td><td data-v="${d.total}" style="padding:12px;vertical-align:top;text-align:right;"><strong style="color:#1e40af;">${money(d.total)}</strong><br><small style="color:#64748b;">Pagado: ${money(d.paid)}</small></td><td data-v="${d.balance}" style="padding:12px;vertical-align:top;text-align:right;color:${d.balance > 0 ? '#dc2626' : '#64748b'};font-weight:900;">${saldoCell}</td><td data-v="${esc(d.status)}" style="padding:12px;vertical-align:top;">${statusBadge}</td><td style="padding:12px;vertical-align:top;font-size:12px;">${tiempoTxt}</td></tr>`;
         }).join('')}</tbody></table>` : `<div style="padding:34px;text-align:center;color:#64748b;background:#f8fafc;border:1px dashed #cbd5e1;border-radius:10px;">No hay compras para mostrar con los filtros actuales.</div>`;
 
         const productDetailRows = buildProductPurchaseDetail(real);
         const productDetailHtml = renderProductoDetalleHtml(productDetailRows);
 
-        app.innerHTML = `<div class="vista-header" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;gap:14px;flex-wrap:wrap;"><div><h2 style="margin:0;color:#0f172a;">Reporte de Compras</h2><p style="color:#64748b;margin:4px 0 0;">Abastecimiento, recepciones, compromisos y saldos por proveedor.</p></div><div style="display:flex;gap:10px;flex-wrap:wrap;"><button onclick="exportarReporteCompras()" style="padding:10px 18px;background:#16a34a;color:white;border:none;border-radius:7px;cursor:pointer;font-weight:bold;">Exportar CSV</button><button onclick="renderReporteCompras()" style="padding:10px 18px;background:#2563eb;color:white;border:none;border-radius:7px;cursor:pointer;font-weight:bold;">Actualizar</button></div></div>
-        <div style="background:white;border:1px solid #e2e8f0;padding:16px;border-radius:10px;margin-bottom:18px;display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px;align-items:end;"><div style="grid-column:span 2;"><label style="font-size:11px;font-weight:800;color:#475569;display:block;margin-bottom:5px;">BUSCAR</label><input type="search" id="rcProveedor" value="${esc(document.getElementById('rcProveedor')?.value || '')}" placeholder="Proveedor, folio o producto" onkeydown="if(event.key==='Enter')renderReporteCompras()" style="width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;"></div><div><label style="font-size:11px;font-weight:800;color:#475569;display:block;margin-bottom:5px;">PROVEEDOR</label><select id="rcProveedorFiltro" style="width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:6px;">${supplierSelectCompras}</select></div><div><label style="font-size:11px;font-weight:800;color:#475569;display:block;margin-bottom:5px;">CONSIGNACION</label><select id="rcConsignacion" style="width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:6px;"><option value="">Con y sin consignacion</option><option value="sin">Solo compra propia</option><option value="solo">Solo consignacion</option></select></div><div><label style="font-size:11px;font-weight:800;color:#475569;display:block;margin-bottom:5px;">DESDE</label><input type="date" id="rcFechaDesde" value="${esc(document.getElementById('rcFechaDesde')?.value || '')}" style="width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;"></div><div><label style="font-size:11px;font-weight:800;color:#475569;display:block;margin-bottom:5px;">HASTA</label><input type="date" id="rcFechaHasta" value="${esc(document.getElementById('rcFechaHasta')?.value || '')}" style="width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;"></div><button onclick="renderReporteCompras()" style="padding:10px 18px;background:#0f172a;color:white;border:none;border-radius:7px;cursor:pointer;font-weight:bold;">Filtrar</button><details ${compraFilterState.type && compraFilterState.type !== 'todos' || compraFilterState.category || compraFilterState.subcategory || compraFilterState.status && compraFilterState.status !== 'operativas' || compraFilterState.order && compraFilterState.order !== 'fecha_desc' ? 'open' : ''} style="grid-column:1/-1;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px;"><summary style="cursor:pointer;font-size:12px;font-weight:900;color:#334155;text-transform:uppercase;">Filtros avanzados</summary><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px;align-items:end;margin-top:12px;"><div><label style="font-size:11px;font-weight:800;color:#475569;display:block;margin-bottom:5px;">CATEGORIA</label><select id="rcCategoria" onchange="document.getElementById('rcSubcategoria').value='';renderReporteCompras()" style="width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:6px;">${categorySelectCompras}</select></div><div><label style="font-size:11px;font-weight:800;color:#475569;display:block;margin-bottom:5px;">SUBCATEGORIA</label><select id="rcSubcategoria" style="width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:6px;">${subcategorySelectCompras}</select></div><div><label style="font-size:11px;font-weight:800;color:#475569;display:block;margin-bottom:5px;">TIPO</label><select id="rcTipo" style="width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:6px;"><option value="todos">Todos</option><option value="compra">Compras/recepciones</option><option value="orden">Ordenes</option><option value="consignacion">Consignacion</option><option value="credito">Credito proveedor</option><option value="contado">Contado/debito</option></select></div><div><label style="font-size:11px;font-weight:800;color:#475569;display:block;margin-bottom:5px;">ESTADO</label><select id="rcEstado" style="width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:6px;"><option value="operativas">Operativas</option><option value="todas">Todas</option><option value="pendientes">Pendientes</option><option value="recibidas">Recibidas</option><option value="canceladas">Canceladas</option></select></div><div><label style="font-size:11px;font-weight:800;color:#475569;display:block;margin-bottom:5px;">ORDEN</label><select id="rcOrden" style="width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:6px;"><option value="fecha_desc">Mas recientes</option><option value="fecha_asc">Mas antiguas</option><option value="total_desc">Mayor importe</option><option value="total_asc">Menor importe</option><option value="saldo_desc">Mayor saldo</option><option value="proveedor">Proveedor A-Z</option></select></div></div></details></div>
+        app.innerHTML = `<div class="vista-header" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;gap:14px;flex-wrap:wrap;"><div><h2 style="margin:0;color:#0f172a;">Reporte de Compras</h2><p style="color:#64748b;margin:4px 0 0;">${esc(rcCtxTxt)}</p></div><div style="display:flex;gap:10px;flex-wrap:wrap;"><button onclick="exportarReporteCompras()" style="padding:10px 18px;background:#16a34a;color:white;border:none;border-radius:7px;cursor:pointer;font-weight:bold;">Exportar CSV</button><button onclick="renderReporteCompras()" style="padding:10px 18px;background:#2563eb;color:white;border:none;border-radius:7px;cursor:pointer;font-weight:bold;">Actualizar</button></div></div>
+        ${rcFiltrosHtml({ state: compraFilterState, product: compraFilterState.product || '', q: compraFilterState.q || '', from: compraFilterState.from || '', to: compraFilterState.to || '', productOptions: rcProductOptions, categorySelect: categorySelectCompras, subcategorySelect: subcategorySelectCompras, supplierSelect: supplierSelectCompras })}
         ${compraChips}
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:15px;margin-bottom:20px;">${kpi('Compras recibidas', money(receivedTotal), '#0f766e')}${kpi('Ordenes abiertas', `${openOrders.length} (${money(openOrders.reduce((s, d) => s + d.total, 0))})`, '#1e40af')}${kpi('Saldo pendiente', money(pending), '#dc2626', 'Consignacion ya cuenta solo el pasivo real')}${kpi('Consignacion recibida', money(consignment), '#7c3aed', 'Mercancia en resguardo, aun no es deuda')}${kpi('Pasivo real consignacion', money(consigLiabilityTotal), consigLiabilityTotal > 0 ? '#dc2626' : '#16a34a', `${money(consigPendingStockTotal)} en inventario sin vender`)}${kpi('Piezas recibidas', units, '#334155')}${kpi('Ticket promedio', money(avg), '#d97706')}</div>
+        ${rcHayProyeccion ? `<div style="background:#faf5ff;border:1px solid #e9d5ff;color:#581c87;border-radius:10px;padding:10px 14px;margin-bottom:16px;font-size:12.5px;">ℹ️ Con el filtro de producto/categoría, los importes (total, piezas) son <b>solo de los artículos filtrados</b>. Pagado y saldo se prorratean según el peso de esos artículos dentro de cada compra.</div>` : ''}
+        ${rcHistorialHtml(rows, rcF)}
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:15px;margin-bottom:20px;">${kpi('Compras recibidas', money(receivedTotal), '#0f766e', `${real.length} documento(s)${rcFiltroItem ? ' · solo lo filtrado' : ''}`)}${kpi('Ordenes abiertas', `${openOrders.length} (${money(openOrders.reduce((s, d) => s + d.total, 0))})`, '#1e40af')}${kpi('Saldo pendiente', money(pending), '#dc2626', rcHayProyeccion ? 'Prorrateado por artículo filtrado' : 'Consignacion ya cuenta solo el pasivo real')}${kpi('Consignacion recibida', money(consignment), '#7c3aed', 'Mercancia en resguardo, aun no es deuda')}${kpi('Pasivo real consignacion', money(consigLiabilityTotal), consigLiabilityTotal > 0 ? '#dc2626' : '#16a34a', `${money(consigPendingStockTotal)} en inventario sin vender`)}${kpi('Piezas recibidas', units, '#334155', `${real.reduce((sum, d) => sum + (d.lines || []).length, 0)} renglón(es)`)}${kpi('Ticket promedio', money(avg), '#d97706', 'por documento recibido')}</div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:15px;margin-bottom:20px;">${kpi('Tiempo promedio de entrega', avgLeadDays !== null ? `${avgLeadDays.toFixed(1)} dias` : 'Sin datos', '#0891b2', leadSamples.length ? `${leadSamples.length} recepcion(es) vinculada(s) a OC` : 'Requiere recepciones ligadas a una OC')}${kpi('OC retrasadas', `${lateOrders.length}`, lateOrders.length ? '#dc2626' : '#16a34a', lateOrders.length ? 'vs. fecha de entrega estimada' : 'Ninguna fuera de tiempo')}${kpi('Costo promedio por unidad', money(unitCost), '#0f766e', `${units} pza(s) recibidas`)}${kpi('Piezas en ordenes abiertas', pendingUnits, '#1e40af', `${openOrders.length} orden(es) pendiente(s)`)}</div>
-        <div style="display:grid;grid-template-columns:minmax(0,1.2fr) minmax(280px,.8fr);gap:16px;margin-bottom:20px;"><div style="background:white;border:1px solid #e2e8f0;padding:18px;border-radius:10px;"><h3 style="margin:0 0 15px;color:#0f172a;font-size:16px;">Compras recibidas por mes</h3>${chartByMonth(real, d => d.total, '#0f766e', '#1e40af')}</div><div style="background:white;border:1px solid #e2e8f0;padding:18px;border-radius:10px;"><h3 style="margin:0 0 12px;color:#0f172a;font-size:16px;">Por metodo / politica</h3>${bars(topMethods, receivedTotal, '#0f766e')}</div></div>
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin-bottom:20px;"><div style="background:white;border:1px solid #e2e8f0;border-radius:10px;padding:18px;"><h3 style="margin:0 0 12px;font-size:16px;color:#0f172a;">Top proveedores</h3>${bars(topSuppliers, receivedTotal, '#1e40af')}</div><div style="background:white;border:1px solid #e2e8f0;border-radius:10px;padding:18px;"><h3 style="margin:0 0 12px;font-size:16px;color:#0f172a;">Lectura de control</h3><div style="display:grid;gap:10px;font-size:13px;color:#334155;"><div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;"><strong style="display:block;color:#0f172a;">Documentos mostrados</strong>${rows.length}</div><div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;"><strong style="display:block;color:#0f172a;">Recepciones / directas</strong>${real.length}</div><div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;"><strong style="display:block;color:#0f172a;">Saldo vs recibido</strong>${receivedTotal > 0 ? ((pending / receivedTotal) * 100).toFixed(1) : '0.0'}%</div></div></div></div>
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin-bottom:20px;"><div style="background:white;border:1px solid #e2e8f0;border-radius:10px;padding:18px;"><h3 style="margin:0 0 4px;font-size:16px;color:#0f172a;">Tiempos de entrega por proveedor</h3><p style="margin:0 0 10px;font-size:12px;color:#64748b;">Dias promedio entre emision de OC y recepcion.</p>${statBars(supplierLead, v => `${v} d`, '#0891b2')}</div><div style="background:white;border:1px solid #e2e8f0;border-radius:10px;padding:18px;"><h3 style="margin:0 0 4px;font-size:16px;color:#0f172a;">Cobertura y desplazamiento por categoria</h3><p style="margin:0 0 10px;font-size:12px;color:#64748b;">Stock actual vs. ventas de los ultimos 90 dias.</p><div style="overflow-x:auto;">${coverageTable}</div></div></div>
-        <div style="background:white;border:1px solid #e2e8f0;padding:18px;border-radius:10px;margin-bottom:20px;"><h3 style="margin:0 0 4px;color:#0f172a;font-size:16px;">Consignacion: pasivo real por proveedor</h3><p style="margin:0 0 12px;font-size:12px;color:#64748b;">Independiente de los filtros de fecha: refleja el saldo vigente hoy, no el movimiento del periodo.${consigAdvanceAvailableTotal > 0.01 ? ` Anticipos disponibles sin aplicar: ${money(consigAdvanceAvailableTotal)}.` : ''}</p>${consigPanel}</div>
-        <div style="background:white;border:1px solid #e2e8f0;padding:18px;border-radius:10px;margin-bottom:20px;"><h3 style="margin:0 0 15px;color:#0f172a;font-size:16px;">Detalle de Compras</h3><div style="overflow-x:auto;">${table}</div></div>
-        <div style="background:white;border:1px solid #e2e8f0;padding:18px;border-radius:10px;"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:15px;"><div><h3 style="margin:0;color:#0f172a;font-size:16px;">Detalle por Producto</h3><p style="margin:4px 0 0;font-size:12px;color:#64748b;">Precios pagados, fechas y unidades por producto, segun los filtros aplicados arriba. Da clic en un producto para ver su historial.</p></div><div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;"><input type="search" id="rcpBuscarProducto" placeholder="Buscar producto..." oninput="filtrarDetalleProductoCompras(this.value)" style="padding:9px;border:1px solid #cbd5e1;border-radius:6px;min-width:200px;"><button onclick="exportarDetalleProductoCompras()" style="padding:10px 18px;background:#16a34a;color:white;border:none;border-radius:7px;cursor:pointer;font-weight:bold;">Exportar CSV</button></div></div>${productDetailHtml}</div>`;
+        <div style="display:grid;grid-template-columns:minmax(0,1.2fr) minmax(280px,.8fr);gap:16px;margin-bottom:20px;"><div style="background:white;border:1px solid #e2e8f0;padding:18px;border-radius:10px;"><h3 style="margin:0 0 15px;color:#0f172a;font-size:16px;">Compras recibidas por mes${rcFiltroItem ? ' — solo lo filtrado' : ''}</h3>${chartByMonth(real, d => d.total, '#0f766e', '#1e40af')}</div><div style="background:white;border:1px solid #e2e8f0;padding:18px;border-radius:10px;"><h3 style="margin:0 0 12px;color:#0f172a;font-size:16px;">Por metodo / politica</h3>${bars(topMethods, receivedTotal, '#0f766e')}</div></div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin-bottom:20px;"><div style="background:white;border:1px solid #e2e8f0;border-radius:10px;padding:18px;"><h3 style="margin:0 0 12px;font-size:16px;color:#0f172a;">Top proveedores${rcFiltroItem ? ' — de lo filtrado' : ''}</h3>${bars(topSuppliers, receivedTotal, '#1e40af')}</div><div style="background:white;border:1px solid #e2e8f0;border-radius:10px;padding:18px;"><h3 style="margin:0 0 12px;font-size:16px;color:#0f172a;">Lectura de control</h3><div style="display:grid;gap:10px;font-size:13px;color:#334155;"><div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;"><strong style="display:block;color:#0f172a;">Documentos mostrados</strong>${rows.length}</div><div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;"><strong style="display:block;color:#0f172a;">Recepciones / directas</strong>${real.length}</div><div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;"><strong style="display:block;color:#0f172a;">Saldo vs recibido</strong>${receivedTotal > 0 ? ((pending / receivedTotal) * 100).toFixed(1) : '0.0'}%</div></div></div></div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin-bottom:20px;"><div style="background:white;border:1px solid #e2e8f0;border-radius:10px;padding:18px;"><h3 style="margin:0 0 4px;font-size:16px;color:#0f172a;">Tiempos de entrega por proveedor</h3><p style="margin:0 0 10px;font-size:12px;color:#64748b;">Dias promedio entre emision de OC y recepcion.</p>${statBars(supplierLead, v => `${v} d`, '#0891b2')}</div><div style="background:white;border:1px solid #e2e8f0;border-radius:10px;padding:18px;"><h3 style="margin:0 0 4px;font-size:16px;color:#0f172a;">Cobertura y desplazamiento por categoria${rcFiltroItem ? ' — solo categorías de lo filtrado' : ''}</h3><p style="margin:0 0 10px;font-size:12px;color:#64748b;">Stock actual vs. ventas de los ultimos 90 dias.</p><div style="overflow-x:auto;">${coverageTable}</div></div></div>
+        <div style="background:white;border:1px solid #e2e8f0;padding:18px;border-radius:10px;margin-bottom:20px;"><h3 style="margin:0 0 4px;color:#0f172a;font-size:16px;">Consignacion: pasivo real por proveedor${rcFiltroItem ? ' <small style="font-weight:600;color:#94a3b8;">(es por proveedor; no cambia con producto/categoría)</small>' : ''}</h3><p style="margin:0 0 12px;font-size:12px;color:#64748b;">Independiente de los filtros de fecha: refleja el saldo vigente hoy, no el movimiento del periodo.${consigAdvanceAvailableTotal > 0.01 ? ` Anticipos disponibles sin aplicar: ${money(consigAdvanceAvailableTotal)}.` : ''}</p>${consigPanel}</div>
+        <div style="background:white;border:1px solid #e2e8f0;padding:18px;border-radius:10px;margin-bottom:20px;"><h3 style="margin:0 0 15px;color:#0f172a;font-size:16px;">Detalle de Compras (${rows.length})${rcFiltroItem ? ' — solo los artículos filtrados' : ''}</h3><div style="overflow-x:auto;">${table}</div></div>
+        <div style="background:white;border:1px solid #e2e8f0;padding:18px;border-radius:10px;"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:15px;"><div><h3 style="margin:0;color:#0f172a;font-size:16px;">Detalle por Producto (${productDetailRows.length})</h3><p style="margin:4px 0 0;font-size:12px;color:#64748b;">Precios pagados, fechas, unidades y si se compró solo o junto con otros, según los filtros de arriba. Da clic en un producto para ver su historial.</p></div><div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;"><input type="search" id="rcpBuscarProducto" placeholder="Buscar producto..." oninput="filtrarDetalleProductoCompras(this.value)" style="padding:9px;border:1px solid #cbd5e1;border-radius:6px;min-width:200px;"><button onclick="exportarDetalleProductoCompras()" style="padding:10px 18px;background:#16a34a;color:white;border:none;border-radius:7px;cursor:pointer;font-weight:bold;">Exportar CSV</button></div></div>${productDetailHtml}</div>`;
         const cf = window._rplusCompraFiltros || {};
         if (document.getElementById('rcProveedorFiltro')) document.getElementById('rcProveedorFiltro').value = cf.supplier || '';
         if (document.getElementById('rcConsignacion')) document.getElementById('rcConsignacion').value = cf.consignacion || '';
