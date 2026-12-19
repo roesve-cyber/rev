@@ -1620,7 +1620,8 @@ function _bonoFechaSaldada(cuenta) {
 }
 
 function _bonoCuentaCancelada(c) {
-    return String(c?.estado || c?.estatus || '').toLowerCase().includes('cancel') || c?.incobrable === true;
+    const _e = String(c?.estado || c?.estatus || '').toLowerCase();
+    return _e.includes('cancel') || _e === 'fusionada' || c?.incobrable === true;
 }
 
 function _bonoCuentasMapa() {
