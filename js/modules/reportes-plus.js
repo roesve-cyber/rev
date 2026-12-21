@@ -920,13 +920,108 @@
         th.dataset.dir = asc ? 'asc' : 'desc';
         const arrow = th.querySelector('.rc-arrow'); if (arrow) arrow.textContent = asc ? '▲' : '▼';
         const val = (r) => { const td = r.cells[col]; const v = td && td.dataset.v !== undefined ? td.dataset.v : (td ? td.textContent.trim() : ''); return tipo === 'n' ? (Number(v) || 0) : String(v); };
-        const rows = [...t.tBodies[0].rows];
+        const rows = [...t.tBodies[0].rows].filter(r => !r.classList.contains('rcDetRow'));
         rows.sort((a, b) => {
             const x = val(a), y = val(b);
             const c = tipo === 'n' ? (x - y) : String(x).localeCompare(String(y), 'es');
             return asc ? c : -c;
         });
-        rows.forEach(r => t.tBodies[0].appendChild(r));
+        rows.forEach(r => {
+            t.tBodies[0].appendChild(r);
+            const det = r.dataset.det ? document.getElementById(r.dataset.det) : null;
+            if (det) t.tBodies[0].appendChild(det);
+        });
+    };
+
+    // ===== Detalle desplegable de una compra (clic en la fila de "Detalle de Compras") =====
+    // Solo usa datos ya cargados (StorageService.get lee la copia local): sin lecturas ni listeners nuevos.
+    const RC_FORMA_PAGO = { contado: 'Contado', credito_proveedor: 'Crédito proveedor', credito: 'Crédito proveedor', msi: 'Meses sin intereses', consignacion: 'Consignación', transferencia: 'Transferencia', efectivo: 'Efectivo', debito: 'Débito', tarjeta: 'Tarjeta' };
+    function rcFormaPagoLabel(m) {
+        const k = String(m || '').toLowerCase().trim();
+        if (!k) return '—';
+        if (RC_FORMA_PAGO[k]) return RC_FORMA_PAGO[k];
+        const hit = Object.keys(RC_FORMA_PAGO).find(x => k.includes(x));
+        return hit ? RC_FORMA_PAGO[hit] : esc(m);
+    }
+    function rcCxpDeCompra(d) {
+        const lista = arr('cuentasPorPagar');
+        const mismo = (a, b) => a !== null && a !== undefined && a !== '' && String(a) === String(b);
+        let exacto = lista.filter(cp => mismo(d.docId, cp.compraId) || mismo(d.docId, cp.id));
+        if (exacto.length) return { cxps: exacto, porOC: false };
+        const ids = [d.ocId, d.raw?.compraId].filter(v => v !== null && v !== undefined && v !== '');
+        const viaOC = lista.filter(cp => ids.some(i => mismo(i, cp.compraId) || mismo(i, cp.id)));
+        return { cxps: viaOC, porOC: viaOC.length > 0 };
+    }
+    function rcDiasEntre(a, b) { return Math.max(0, Math.round((b - a) / 86400000)); }
+    function rcDetalleCompraHtml(d) {
+        const hoy = new Date();
+        const todas = d.allLines || d.lines || [];
+        const visibles = new Set(d.lines || []);
+        const sumaLineas = todas.reduce((s, l) => s + (Number(l.subtotal) || 0), 0);
+        const filas = todas.map(l => {
+            const apagada = d.projected && !visibles.has(l);
+            return `<tr style="border-bottom:1px solid #e2e8f0;${apagada ? 'opacity:.45;' : ''}"><td style="padding:7px 10px;"><strong>${esc(l.name)}</strong>${l.feat ? `<br><small style="color:#64748b;">${esc(l.feat)}</small>` : ''}</td><td style="padding:7px 10px;color:#64748b;">${esc(l.category || '—')}${l.subcategory ? `<br><small>${esc(l.subcategory)}</small>` : ''}</td><td style="padding:7px 10px;text-align:center;font-weight:800;">${l.qty}</td><td style="padding:7px 10px;text-align:right;">${money(l.unit)}</td><td style="padding:7px 10px;text-align:right;font-weight:800;color:#1e40af;">${money(l.subtotal)}</td></tr>`;
+        }).join('');
+        const tablaLineas = todas.length
+            ? `<div style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:12.5px;min-width:520px;"><thead><tr style="background:#eef2f7;color:#334155;text-align:left;"><th style="padding:7px 10px;">Producto</th><th style="padding:7px 10px;">Categoría</th><th style="padding:7px 10px;text-align:center;">Cant.</th><th style="padding:7px 10px;text-align:right;">Costo unit.</th><th style="padding:7px 10px;text-align:right;">Importe</th></tr></thead><tbody>${filas}</tbody><tfoot><tr style="background:#f1f5f9;"><td colspan="4" style="padding:7px 10px;text-align:right;font-weight:800;">Suma de renglones</td><td style="padding:7px 10px;text-align:right;font-weight:900;">${money(sumaLineas)}</td></tr></tfoot></table></div>${Math.abs(sumaLineas - d.docTotal) > 0.5 ? `<div style="font-size:11px;color:#92400e;margin-top:4px;">El total del documento (${money(d.docTotal)}) difiere de la suma de renglones; puede incluir descuentos, flete o ajustes.</div>` : ''}${d.projected ? `<div style="font-size:11px;color:#7c3aed;margin-top:4px;">Los renglones atenuados no coinciden con el filtro de producto/categoría.</div>` : ''}`
+            : `<div style="color:#94a3b8;font-size:13px;">Este documento no trae detalle de artículos.</div>`;
+
+        const { cxps, porOC } = rcCxpDeCompra(d);
+        const cc = d.raw?.condicionesComerciales || {};
+        let pagoHtml = '';
+        const celdas = [];
+        celdas.push(['Forma de pago', rcFormaPagoLabel(cc.metodoPago || d.method) + (cc.metodoPago === 'msi' && cc.meses ? ` · ${esc(cc.meses)} meses` : '')]);
+        celdas.push(['Total', money(d.total)]);
+        celdas.push(['Pagado', money(d.paid)]);
+        celdas.push(['Saldo', `<span style="color:${d.balance > 0.01 ? '#dc2626' : '#16a34a'};font-weight:900;">${money(d.balance)}</span>`]);
+        if (d.leadDays !== null && d.leadDays !== undefined) celdas.push(['Entrega', `${d.leadDays} d desde la OC${d.lateDays > 0 ? ` (+${d.lateDays} d vs estimado)` : ''}`]);
+        else if (d.diasAbierta !== null && d.diasAbierta !== undefined) celdas.push(['Orden abierta', `${d.diasAbierta} d`]);
+
+        if (cxps.length) {
+            const cp = cxps[0];
+            const fCxp = cp.fecha ? parseDate(cp.fecha) : d.date;
+            const venc = parseDate(cp.vencimientoIso || cp.vencimiento);
+            const vencValido = venc instanceof Date && venc.getFullYear() >= 2000;
+            const plazo = Number(cp.plazo || 0) || (vencValido && fCxp.getFullYear() >= 2000 ? rcDiasEntre(fCxp, venc) : 0);
+            if (plazo > 0) celdas.push(['Plazo de pago', `${plazo} días`]);
+            if (vencValido) {
+                let est = '';
+                if (d.balance > 0.01) {
+                    const dd = Math.round((venc - hoy) / 86400000);
+                    est = dd >= 0 ? ` <small style="color:#0f766e;">(vence en ${dd} d)</small>` : ` <small style="color:#dc2626;font-weight:800;">(vencida hace ${Math.abs(dd)} d)</small>`;
+                }
+                celdas.push(['Vence', `${esc(dateLabel(venc, ''))}${est}`]);
+            }
+            const abonos = cxps.flatMap(c => (c.abonos || []).map(a => ({ a, c })));
+            const filasAb = abonos.map(({ a }) => {
+                const fa = parseDate(a.fecha);
+                const ok = fa instanceof Date && fa.getFullYear() >= 2000 && d.date.getFullYear() >= 2000;
+                return `<tr style="border-bottom:1px solid #e2e8f0;"><td style="padding:6px 10px;white-space:nowrap;">${esc(ok ? dateLabel(fa, String(a.fecha || '')) : String(a.fecha || '—'))}</td><td style="padding:6px 10px;text-align:right;font-weight:800;">${money(a.monto)}</td><td style="padding:6px 10px;">${esc(a.cuenta || a.metodo || '—')}</td><td style="padding:6px 10px;text-align:center;">${ok ? `${rcDiasEntre(d.date, fa)} d` : '—'}</td><td style="padding:6px 10px;color:#64748b;">${esc(a.nota || '')}</td></tr>`;
+            }).join('');
+            pagoHtml = `${abonos.length ? `<div style="overflow-x:auto;margin-top:10px;"><table style="width:100%;border-collapse:collapse;font-size:12.5px;min-width:480px;"><thead><tr style="background:#eef2f7;color:#334155;text-align:left;"><th style="padding:6px 10px;">Fecha de pago</th><th style="padding:6px 10px;text-align:right;">Monto</th><th style="padding:6px 10px;">Cuenta / forma</th><th style="padding:6px 10px;text-align:center;">Días desde la compra</th><th style="padding:6px 10px;">Nota</th></tr></thead><tbody>${filasAb}</tbody></table></div>` : `<div style="font-size:12.5px;color:#94a3b8;margin-top:8px;">Sin pagos registrados todavía.</div>`}${porOC ? `<div style="font-size:11px;color:#92400e;margin-top:4px;">Cuenta por pagar ligada a la orden de compra; si hubo varias recepciones, los pagos pueden incluir otras.</div>` : ''}`;
+        } else if (/contado|efectivo|transfer|debito|tarjeta/.test(String(cc.metodoPago || d.method || '').toLowerCase()) && !d.consignment) {
+            pagoHtml = `<div style="font-size:12.5px;color:#64748b;margin-top:8px;">Pago de contado: sin plazo (0 días).</div>`;
+        } else if (d.consignment) {
+            pagoHtml = `<div style="font-size:12.5px;color:#6d28d9;margin-top:8px;">Consignación: se paga conforme se vende cada pieza, no tiene plazo fijo.</div>`;
+        } else {
+            pagoHtml = `<div style="font-size:12.5px;color:#94a3b8;margin-top:8px;">No se encontró cuenta por pagar ligada a este documento.</div>`;
+        }
+        const grid = celdas.map(([k, v]) => `<div style="background:white;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;"><div style="font-size:10.5px;color:#64748b;text-transform:uppercase;font-weight:700;">${k}</div><div style="font-size:13px;color:#0f172a;margin-top:2px;">${v}</div></div>`).join('');
+        return `<div style="padding:14px 16px;border-left:4px solid #2563eb;">
+            <div style="font-size:12px;font-weight:800;color:#334155;margin-bottom:6px;">Productos, costos e importes</div>${tablaLineas}
+            <div style="font-size:12px;font-weight:800;color:#334155;margin:14px 0 6px;">Forma y días de pago</div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;">${grid}</div>${pagoHtml}</div>`;
+    }
+    window.rcToggleDetalleCompra = function(i) {
+        const fila = document.querySelector(`#rcTablaDocs tr.rcDocRow[data-i="${i}"]`);
+        const d = (window._rcDocsRows || [])[i];
+        if (!fila || !d) return;
+        const existente = document.getElementById(`rcDet_${i}`);
+        const flecha = fila.querySelector('.rc-caret');
+        if (existente) { existente.remove(); if (flecha) flecha.textContent = '▸'; return; }
+        const cols = fila.cells.length;
+        fila.insertAdjacentHTML('afterend', `<tr class="rcDetRow" id="rcDet_${i}"><td colspan="${cols}" style="padding:0;background:#f8fafc;">${rcDetalleCompraHtml(d)}</td></tr>`);
+        if (flecha) flecha.textContent = '▾';
     };
 
     // Panel de HISTORIAL (producto / categoría / subcategoría / búsqueda).
@@ -1381,6 +1476,9 @@
             consignment,
             consignReal,
             ref: doc.ordenCompraId || doc.compraId || doc.id || '',
+            docId: doc.id ?? null,
+            ocId: doc.ordenCompraId ?? null,
+            raw: doc,
             leadDays,
             lateDays,
             diasAbierta
@@ -1618,7 +1716,7 @@
             { key: 'type', id: 'rcTipo', label: 'Tipo', options: { compra: 'Compras/recepciones', orden: 'Ordenes', consignacion: 'Consignacion', credito: 'Credito proveedor', contado: 'Contado/debito' } }
         ], 'renderReporteCompras');
 
-        const table = rows.length ? `<table id="rcTablaDocs" style="width:100%;border-collapse:collapse;min-width:1280px;"><thead><tr style="background:#f8fafc;color:#334155;text-align:left;">${rcTh('rcTablaDocs', 0, 'Folio', 't', 'left', 'padding:12px;')}${rcTh('rcTablaDocs', 1, 'Fecha', 'n', 'left', 'padding:12px;')}${rcTh('rcTablaDocs', 2, 'Proveedor', 't', 'left', 'padding:12px;')}<th style="padding:12px;">${rcFiltroItem ? 'Artículos filtrados' : 'Articulos'}</th>${rcTh('rcTablaDocs', 4, '¿Solo o mixta?', 'n', 'left', 'padding:12px;')}${rcTh('rcTablaDocs', 5, 'Pzas', 'n', 'center', 'padding:12px;')}${rcTh('rcTablaDocs', 6, 'Total / Pagado', 'n', 'right', 'padding:12px;')}${rcTh('rcTablaDocs', 7, 'Saldo', 'n', 'right', 'padding:12px;')}${rcTh('rcTablaDocs', 8, 'Estado', 't', 'left', 'padding:12px;')}<th style="padding:12px;">Tiempos</th></tr></thead><tbody>${rows.map(d => {
+        const table = rows.length ? `<table id="rcTablaDocs" style="width:100%;border-collapse:collapse;min-width:1280px;"><thead><tr style="background:#f8fafc;color:#334155;text-align:left;">${rcTh('rcTablaDocs', 0, 'Folio', 't', 'left', 'padding:12px;')}${rcTh('rcTablaDocs', 1, 'Fecha', 'n', 'left', 'padding:12px;')}${rcTh('rcTablaDocs', 2, 'Proveedor', 't', 'left', 'padding:12px;')}<th style="padding:12px;">${rcFiltroItem ? 'Artículos filtrados' : 'Articulos'}</th>${rcTh('rcTablaDocs', 4, '¿Solo o mixta?', 'n', 'left', 'padding:12px;')}${rcTh('rcTablaDocs', 5, 'Pzas', 'n', 'center', 'padding:12px;')}${rcTh('rcTablaDocs', 6, 'Total / Pagado', 'n', 'right', 'padding:12px;')}${rcTh('rcTablaDocs', 7, 'Saldo', 'n', 'right', 'padding:12px;')}${rcTh('rcTablaDocs', 8, 'Estado', 't', 'left', 'padding:12px;')}<th style="padding:12px;">Tiempos</th></tr></thead><tbody>${rows.map((d, _ri) => {
             const items = d.items.length ? d.items.slice(0, 3).map(a => `${a.cantidadRec ?? a.cantidad ?? 1}x ${esc(a.nombre || a.productoNombre || a.producto || '-')}`).join('<br>') : '<span style="color:#94a3b8;">Sin detalle</span>';
             const type = d.consignment ? badge('Consignacion', '#ede9fe', '#6d28d9') : badge(d.type, d.source === 'orden' ? '#dbeafe' : '#ecfdf5', d.source === 'orden' ? '#1d4ed8' : '#047857');
             const sLower = String(d.status).toLowerCase();
@@ -1647,9 +1745,10 @@
                 ? badge('Solo 1 artículo', '#dcfce7', '#166534')
                 : badge(`Mixta: ${_tipos.size} artículos`, '#fef3c7', '#92400e');
             const _notaProy = d.projected ? `<br><small style="color:#7c3aed;font-weight:700;">filtrado: ${d.lines.length} de ${(d.allLines || []).length} renglón(es) · documento completo ${money(d.docTotal)}</small>` : '';
-            return `<tr style="border-bottom:1px solid #e2e8f0;"><td data-v="${esc(d.folio)}" style="padding:12px;vertical-align:top;"><strong>${esc(d.folio)}</strong><br>${type}</td><td data-v="${d.date.getTime()}" style="padding:12px;vertical-align:top;white-space:nowrap;">${esc(d.dateText)}</td><td data-v="${esc(d.supplier)}" style="padding:12px;vertical-align:top;"><strong>${esc(d.supplier)}</strong><br><small style="color:#64748b;">${esc(d.method || '-')}</small></td><td style="padding:12px;vertical-align:top;font-size:12px;">${items}${d.items.length > 3 ? `<br><small style="color:#64748b;">+${d.items.length - 3} mas</small>` : ''}${_notaProy}</td><td data-v="${_tipos.size}" style="padding:12px;vertical-align:top;font-size:12px;">${_formaDoc}</td><td data-v="${d.units}" style="padding:12px;vertical-align:top;text-align:center;font-weight:900;">${d.units}</td><td data-v="${d.total}" style="padding:12px;vertical-align:top;text-align:right;"><strong style="color:#1e40af;">${money(d.total)}</strong><br><small style="color:#64748b;">Pagado: ${money(d.paid)}</small></td><td data-v="${d.balance}" style="padding:12px;vertical-align:top;text-align:right;color:${d.balance > 0 ? '#dc2626' : '#64748b'};font-weight:900;">${saldoCell}</td><td data-v="${esc(d.status)}" style="padding:12px;vertical-align:top;">${statusBadge}</td><td style="padding:12px;vertical-align:top;font-size:12px;">${tiempoTxt}</td></tr>`;
+            return `<tr class="rcDocRow" data-i="${_ri}" data-det="rcDet_${_ri}" onclick="rcToggleDetalleCompra(${_ri})" title="Clic para ver productos, costos y forma de pago" style="border-bottom:1px solid #e2e8f0;cursor:pointer;"><td data-v="${esc(d.folio)}" style="padding:12px;vertical-align:top;"><strong><span class="rc-caret" style="color:#2563eb;">▸</span> ${esc(d.folio)}</strong><br>${type}</td><td data-v="${d.date.getTime()}" style="padding:12px;vertical-align:top;white-space:nowrap;">${esc(d.dateText)}</td><td data-v="${esc(d.supplier)}" style="padding:12px;vertical-align:top;"><strong>${esc(d.supplier)}</strong><br><small style="color:#64748b;">${esc(d.method || '-')}</small></td><td style="padding:12px;vertical-align:top;font-size:12px;">${items}${d.items.length > 3 ? `<br><small style="color:#64748b;">+${d.items.length - 3} mas</small>` : ''}${_notaProy}</td><td data-v="${_tipos.size}" style="padding:12px;vertical-align:top;font-size:12px;">${_formaDoc}</td><td data-v="${d.units}" style="padding:12px;vertical-align:top;text-align:center;font-weight:900;">${d.units}</td><td data-v="${d.total}" style="padding:12px;vertical-align:top;text-align:right;"><strong style="color:#1e40af;">${money(d.total)}</strong><br><small style="color:#64748b;">Pagado: ${money(d.paid)}</small></td><td data-v="${d.balance}" style="padding:12px;vertical-align:top;text-align:right;color:${d.balance > 0 ? '#dc2626' : '#64748b'};font-weight:900;">${saldoCell}</td><td data-v="${esc(d.status)}" style="padding:12px;vertical-align:top;">${statusBadge}</td><td style="padding:12px;vertical-align:top;font-size:12px;">${tiempoTxt}</td></tr>`;
         }).join('')}</tbody></table>` : `<div style="padding:34px;text-align:center;color:#64748b;background:#f8fafc;border:1px dashed #cbd5e1;border-radius:10px;">No hay compras para mostrar con los filtros actuales.</div>`;
 
+        window._rcDocsRows = rows;
         const productDetailRows = buildProductPurchaseDetail(real);
         const productDetailHtml = renderProductoDetalleHtml(productDetailRows);
 
@@ -1664,7 +1763,7 @@
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin-bottom:20px;"><div style="background:white;border:1px solid #e2e8f0;border-radius:10px;padding:18px;"><h3 style="margin:0 0 12px;font-size:16px;color:#0f172a;">Top proveedores${rcFiltroItem ? ' — de lo filtrado' : ''}</h3>${bars(topSuppliers, receivedTotal, '#1e40af')}</div><div style="background:white;border:1px solid #e2e8f0;border-radius:10px;padding:18px;"><h3 style="margin:0 0 12px;font-size:16px;color:#0f172a;">Lectura de control</h3><div style="display:grid;gap:10px;font-size:13px;color:#334155;"><div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;"><strong style="display:block;color:#0f172a;">Documentos mostrados</strong>${rows.length}</div><div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;"><strong style="display:block;color:#0f172a;">Recepciones / directas</strong>${real.length}</div><div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;"><strong style="display:block;color:#0f172a;">Saldo vs recibido</strong>${receivedTotal > 0 ? ((pending / receivedTotal) * 100).toFixed(1) : '0.0'}%</div></div></div></div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin-bottom:20px;"><div style="background:white;border:1px solid #e2e8f0;border-radius:10px;padding:18px;"><h3 style="margin:0 0 4px;font-size:16px;color:#0f172a;">Tiempos de entrega por proveedor</h3><p style="margin:0 0 10px;font-size:12px;color:#64748b;">Dias promedio entre emision de OC y recepcion.</p>${statBars(supplierLead, v => `${v} d`, '#0891b2')}</div><div style="background:white;border:1px solid #e2e8f0;border-radius:10px;padding:18px;"><h3 style="margin:0 0 4px;font-size:16px;color:#0f172a;">Cobertura y desplazamiento por categoria${rcFiltroItem ? ' — solo categorías de lo filtrado' : ''}</h3><p style="margin:0 0 10px;font-size:12px;color:#64748b;">Stock actual vs. ventas de los ultimos 90 dias.</p><div style="overflow-x:auto;">${coverageTable}</div></div></div>
         <div style="background:white;border:1px solid #e2e8f0;padding:18px;border-radius:10px;margin-bottom:20px;"><h3 style="margin:0 0 4px;color:#0f172a;font-size:16px;">Consignacion: pasivo real por proveedor${rcFiltroItem ? ' <small style="font-weight:600;color:#94a3b8;">(es por proveedor; no cambia con producto/categoría)</small>' : ''}</h3><p style="margin:0 0 12px;font-size:12px;color:#64748b;">Independiente de los filtros de fecha: refleja el saldo vigente hoy, no el movimiento del periodo.${consigAdvanceAvailableTotal > 0.01 ? ` Anticipos disponibles sin aplicar: ${money(consigAdvanceAvailableTotal)}.` : ''}</p>${consigPanel}</div>
-        <div style="background:white;border:1px solid #e2e8f0;padding:18px;border-radius:10px;margin-bottom:20px;"><h3 style="margin:0 0 15px;color:#0f172a;font-size:16px;">Detalle de Compras (${rows.length})${rcFiltroItem ? ' — solo los artículos filtrados' : ''}</h3><div style="overflow-x:auto;">${table}</div></div>
+        <div style="background:white;border:1px solid #e2e8f0;padding:18px;border-radius:10px;margin-bottom:20px;"><h3 style="margin:0 0 4px;color:#0f172a;font-size:16px;">Detalle de Compras (${rows.length})${rcFiltroItem ? ' — solo los artículos filtrados' : ''}</h3><p style="margin:0 0 12px;font-size:12px;color:#64748b;">Da clic en una compra para ver sus productos, costos, importes, forma de pago, plazo y pagos realizados.</p><div style="overflow-x:auto;">${table}</div></div>
         <div style="background:white;border:1px solid #e2e8f0;padding:18px;border-radius:10px;"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:15px;"><div><h3 style="margin:0;color:#0f172a;font-size:16px;">Detalle por Producto (${productDetailRows.length})</h3><p style="margin:4px 0 0;font-size:12px;color:#64748b;">Precios pagados, fechas, unidades y si se compró solo o junto con otros, según los filtros de arriba. Da clic en un producto para ver su historial.</p></div><div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;"><input type="search" id="rcpBuscarProducto" placeholder="Buscar producto..." oninput="filtrarDetalleProductoCompras(this.value)" style="padding:9px;border:1px solid #cbd5e1;border-radius:6px;min-width:200px;"><button onclick="exportarDetalleProductoCompras()" style="padding:10px 18px;background:#16a34a;color:white;border:none;border-radius:7px;cursor:pointer;font-weight:bold;">Exportar CSV</button></div></div>${productDetailHtml}</div>`;
         const cf = window._rplusCompraFiltros || {};
         if (document.getElementById('rcProveedorFiltro')) document.getElementById('rcProveedorFiltro').value = cf.supplier || '';
