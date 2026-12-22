@@ -6793,6 +6793,11 @@ function _cancelAbrirModalDevolucion(folioOFolios, candidatos, callback) {
     window._cancelDevolucionCandidatos = candidatos;
     window._cancelDevolucionFolios = folioOFolios;
 
+    // ¿Hay evidencia de que algo salió de tienda (documento de entrega o salida aplicada)?
+    // Si no la hay, lo más probable es que la mercancía solo esté reservada: el texto lo dice
+    // para no afirmar una entrega que el sistema no registró.
+    const hayEvidenciaSalida = candidatos.some(a => a.salidaConfirmadaPorSistema);
+
     const filas = candidatos.map((a, i) => `
         <div style="border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;margin-bottom:8px;">
             <div style="display:flex;align-items:center;gap:10px;">
@@ -6820,12 +6825,20 @@ function _cancelAbrirModalDevolucion(folioOFolios, candidatos, callback) {
         <div style="background:white;border-radius:14px;width:100%;max-width:560px;padding:24px;box-shadow:0 25px 60px rgba(0,0,0,0.35);">
 
             <div id="devPasoPregunta">
+                ${hayEvidenciaSalida ? `
                 <h2 style="margin:0 0 8px;color:#b91c1c;">📦 ¿El cliente te va a entregar de vuelta el producto?</h2>
                 <p style="color:#64748b;font-size:13px;margin-bottom:18px;">Esta venta tiene mercancía que ya salió de la tienda. Antes de cancelar, indica si el cliente la va a regresar.</p>
                 <div style="display:flex;gap:10px;">
                     <button onclick="_cancelDevolucionResponder(true)" style="flex:1;padding:16px;background:#059669;color:white;border:none;border-radius:8px;font-weight:bold;cursor:pointer;">✅ Sí, me la entrega</button>
                     <button onclick="_cancelDevolucionResponder(false)" style="flex:1;padding:16px;background:#dc2626;color:white;border:none;border-radius:8px;font-weight:bold;cursor:pointer;">🚫 No, se la queda</button>
+                </div>` : `
+                <h2 style="margin:0 0 8px;color:#b45309;">📦 ¿Esta mercancía ya se entregó al cliente?</h2>
+                <p style="color:#64748b;font-size:13px;margin-bottom:10px;">El sistema <b>no tiene registro de que algo haya salido de la tienda</b> en esta venta; lo más probable es que solo esté <b>reservada</b>. Si es así, al cancelar se libera la reserva y no se reingresa nada al inventario.</p>
+                <div style="display:flex;gap:10px;">
+                    <button onclick="_cancelDevolucionResponder(false)" style="flex:1;padding:16px;background:#0f766e;color:white;border:none;border-radius:8px;font-weight:bold;cursor:pointer;">🏬 No se entregó<br><small style="font-weight:normal;">(solo reservada)</small></button>
+                    <button onclick="_cancelDevolucionResponder(true)" style="flex:1;padding:16px;background:#059669;color:white;border:none;border-radius:8px;font-weight:bold;cursor:pointer;">↩️ Sí se entregó<br><small style="font-weight:normal;">y el cliente la regresa</small></button>
                 </div>
+                <p style="color:#94a3b8;font-size:12px;margin:10px 0 0;">Si sí se entregó y el cliente se la queda, tampoco se reingresa nada: elige la primera opción.</p>`}
                 <button onclick="document.querySelector('[data-modal=&quot;cancel-devolucion&quot;]')?.remove()" style="width:100%;margin-top:12px;padding:11px;background:#e2e8f0;color:#475569;border:none;border-radius:8px;font-weight:bold;cursor:pointer;">Cerrar</button>
             </div>
 
@@ -7492,7 +7505,7 @@ window.abrirModalCancelarVenta = function(folio, origen, pendienteIndex = -1) {
         _modalCancelacion({
             titulo: `Cancelar venta ${_cancelEsc(folio)}`,
             monto,
-            resumen: `<b>Cliente:</b> ${_cancelEsc(cliente)}<br><b>Origen:</b> ${origen === 'cuarentena' ? 'Bóveda de autorizaciones' : 'Venta registrada'}<br><b>Documentos de entrega activos:</b> ${docsEntrega}<hr style="border:none;border-top:1px solid #e2e8f0;margin:10px 0;">${_cancelContextoVentaHTML(folio, venta, pendiente)}${montoCuponEnEsteFolio > 0.01 ? `<div style="margin-top:10px;padding:8px;background:#faf5ff;border:1px dashed #d8b4fe;border-radius:8px;color:#6b21a8;">🎟️ Esta venta usó ${dinero(montoCuponEnEsteFolio)} de cupón. El monto a reembolsar de arriba ya lo excluye (solo es efectivo real). El cupón se anulará -- no se restaura ni se devuelve en dinero.</div>` : ''}<div style="margin-top:10px;color:#991b1b;font-weight:bold;">Se revertirá cartera, pagarés, caja y mercancía entregada.</div>`,
+            resumen: `<b>Cliente:</b> ${_cancelEsc(cliente)}<br><b>Origen:</b> ${origen === 'cuarentena' ? 'Bóveda de autorizaciones' : 'Venta registrada'}<br><b>Documentos de entrega activos:</b> ${docsEntrega}<hr style="border:none;border-top:1px solid #e2e8f0;margin:10px 0;">${_cancelContextoVentaHTML(folio, venta, pendiente)}${montoCuponEnEsteFolio > 0.01 ? `<div style="margin-top:10px;padding:8px;background:#faf5ff;border:1px dashed #d8b4fe;border-radius:8px;color:#6b21a8;">🎟️ Esta venta usó ${dinero(montoCuponEnEsteFolio)} de cupón. El monto a reembolsar de arriba ya lo excluye (solo es efectivo real). El cupón se anulará -- no se restaura ni se devuelve en dinero.</div>` : ''}<div style="margin-top:10px;color:#991b1b;font-weight:bold;">${_cancelArticulosEntregadosPorFolio(folio).some(a => a.salidaConfirmadaPorSistema) ? 'Se revertirá cartera, pagarés, caja y mercancía entregada.' : 'Se revertirá cartera, pagarés y caja, y se liberarán las reservas de mercancía.'}</div>`,
             onConfirm: "ejecutarCancelacionVenta()"
         });
     });
@@ -7759,7 +7772,7 @@ function _cancelEjecutarVentaSegura(ctx) {
     const partes = ['Venta cancelada.'];
     if (registrarMovimientoReembolso) partes.push(`Devolución de ${dinero(ctx.monto)} registrada desde ${cuenta.etiqueta || cuenta.cuentaId}.`);
     else if (Number(ctx.monto || 0) > 0) partes.push(`No se registró devolución de dinero (${dinero(ctx.monto)} cobrados).`);
-    partes.push('Se revirtieron cartera, pagarés e inventario entregado.');
+    partes.push(articulosReingresados.length > 0 ? 'Se revirtieron cartera, pagarés e inventario entregado.' : 'Se revirtieron cartera y pagarés, y se liberaron las reservas de mercancía.');
     if (cuponesAnulados.cuponesAfectados > 0) partes.push(`\n🎟️ Se anuló ${dinero(cuponesAnulados.montoAnulado)} de cupón (${cuponesAnulados.codigos.join(', ')}) -- no se restauró ni se devolvió en efectivo.`);
     if (comisiones.anuladas > 0) partes.push(`\n💼 Se anuló la comisión pendiente del vendedor (${dinero(comisiones.montoAnulado)}).`);
     if (comisiones.yaPagadas > 0) partes.push(`\n⚠️ La comisión (${dinero(comisiones.montoPagado)}) ya se había pagado al vendedor: quedó marcada para revisión.`);
