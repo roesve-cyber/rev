@@ -7536,100 +7536,202 @@ function _cancelAnularCuponesEnFolio(folio, motivo) {
     return { cuponesAfectados, montoAnulado, codigos };
 }
 
+// 🔒 CANCELACIÓN DE VENTA -- orden de operaciones
+//  1) Candados: la venta no debe estar ya cancelada y el monto a devolver debe
+//     seguir siendo el que se vio al abrir el modal (si cambió, se reabre).
+//  2) El reembolso va PRIMERO (sin comprobante). Si falla, no se toca nada.
+//  3) Se aplican las reversas. Si algo truena a media operación, se compensa el
+//     reembolso con el movimiento contrario y se avisa que revisen el folio.
+//  4) Comprobante, comisiones, historial y auditoría.
+function _cancelVentaCerrarYRefrescar() {
+    document.querySelector('[data-modal="cancelacion-modal"]')?.remove();
+    if (typeof renderCancelaciones === 'function') renderCancelaciones('venta');
+}
+
 window.ejecutarCancelacionVenta = function() {
     const ctx = window._cancelacionActual;
     if (!ctx || ctx.tipo !== 'venta') return;
+    if (window._cancelVentaEnCurso) return;
+    window._cancelVentaEnCurso = true;
+    try { _cancelEjecutarVentaSegura(ctx); }
+    finally { window._cancelVentaEnCurso = false; }
+};
+
+function _cancelEjecutarVentaSegura(ctx) {
     const motivo = document.getElementById('cancelMotivo')?.value || 'Cancelación de venta';
     const devolverDinero = document.getElementById('cancelDevolverDinero')?.checked !== false;
     const cuenta = _cancelCuentaSeleccionada('cancelCuentaReembolso');
     const emitir = devolverDinero && (document.getElementById('cancelEmitirComprobante')?.checked || false);
 
-    const ventas = StorageService.get("ventasRegistradas", []);
-    const vIdx = ventas.findIndex(v => v.folio === ctx.folio);
-    if (vIdx >= 0) {
-        ventas[vIdx].estado = 'Cancelada';
-        ventas[vIdx].estatus = 'Cancelada';
-        ventas[vIdx].fechaCancelacion = _cancelIsoAhora();
-        ventas[vIdx].motivoCancelacion = motivo;
-        StorageService.set("ventasRegistradas", ventas);
+    // 1) Candados (todo contra la copia local más reciente)
+    const venta0 = StorageService.get("ventasRegistradas", []).find(v => v.folio === ctx.folio) || null;
+    const cxc0 = StorageService.get("cuentasPorCobrar", []).find(c => c.folio === ctx.folio) || null;
+    const ap0 = StorageService.get("apartados", []).find(a => a.folio === ctx.folio) || null;
+    const yaCancelado = x => !!x && /cancel/i.test(String(x.estado || x.estatus || ''));
+    if ([venta0, cxc0, ap0].some(yaCancelado)) {
+        alert(`La venta ${ctx.folio} ya está cancelada. No se registró ninguna devolución adicional.`);
+        window._cancelacionActual = null;
+        _cancelVentaCerrarYRefrescar();
+        return;
+    }
+    const pendiente0 = ctx.origen === 'cuarentena' ? (StorageService.get("ventasPendientes", [])[ctx.pendienteIndex] || null) : null;
+    const montoActual = _cancelTotalPagadoVenta(ctx.folio, venta0, pendiente0);
+    if (Math.abs(montoActual - Number(ctx.monto || 0)) > 0.01) {
+        alert(`El monto cobrado de esta venta cambió desde que abriste la cancelación (antes ${dinero(ctx.monto)}, ahora ${dinero(montoActual)}).\n\nNo se canceló nada. Vuelve a abrir la cancelación para ver el monto correcto.`);
+        window._cancelacionActual = null;
+        _cancelVentaCerrarYRefrescar();
+        return;
     }
 
-    // 🛡️ Igual patrón que en los puntos anteriores: se elimina por id con
-    // removeAtomo (transacción real), nunca subiendo el arreglo filtrado
-    // completo. _cancelLimpiarPendientesRelacionados ya cubre el match por
-    // folio; aquí solo hace falta cubrir además el caso de venir señalada por
-    // índice (pendienteIndex), que puede no traer folio identificable.
-    const pendientes = StorageService.get("ventasPendientes", []);
-    pendientes.forEach((p, idx) => {
-        const coincide = idx === ctx.pendienteIndex || p.datosVenta?.folio === ctx.folio || p.args?.[5] === ctx.folio;
-        if (!coincide) return;
-        const idVal = p.idCuarentena || p.id;
-        if (idVal) StorageService.removeAtomo("ventasPendientes", idVal);
-    });
-    _cancelLimpiarPendientesRelacionados(ctx.folio, motivo);
-
-    const cuentas = StorageService.get("cuentasPorCobrar", []);
-    const cIdx = cuentas.findIndex(c => c.folio === ctx.folio);
-    if (cIdx >= 0) {
-        cuentas[cIdx].estado = 'Cancelado';
-        cuentas[cIdx].saldoActual = 0;
-        cuentas[cIdx].fechaCancelacion = _cancelIsoAhora();
-        cuentas[cIdx].motivoCancelacion = motivo;
-        (cuentas[cIdx].abonos || []).forEach(a => a.canceladoPorVenta = true);
-        StorageService.set("cuentasPorCobrar", cuentas);
+    // 2) Reembolso primero: si falla, la venta queda intacta
+    const registrarMovimientoReembolso = devolverDinero && Number(ctx.monto || 0) > 0 && (ctx.origen !== 'cuarentena' || _cancelTieneIngresoCaja(ctx.folio));
+    let reembolsoOk = null;
+    if (registrarMovimientoReembolso) {
+        reembolsoOk = _cancelRegistrarReembolso({
+            monto: ctx.monto,
+            cuentaId: cuenta.cuentaId,
+            etiqueta: cuenta.etiqueta,
+            concepto: `Devolución por cancelación de venta ${ctx.folio}`,
+            referencia: `CANCEL-VENTA-${ctx.folio}`,
+            clienteNombre: ctx.cliente,
+            tipo: 'Cancelación de venta',
+            motivo,
+            emitirComprobante: false,
+            registrarMovimiento: true
+        });
+        if (reembolsoOk === false) {
+            if (window.AuditService?.log) {
+                window.AuditService.log({ accion: 'VENTA_CANCELACION_ABORTADA', modulo: 'Ventas', entidad: 'venta', entidadId: ctx.folio, detalle: `No se pudo registrar la devolución (${dinero(ctx.monto)}). La venta NO se canceló.`, monto: ctx.monto, severidad: 'alerta', datos: { cuenta: cuenta.etiqueta, cliente: ctx.cliente } });
+            }
+            alert(`⚠️ No se pudo registrar la devolución de ${dinero(ctx.monto)} desde "${cuenta.etiqueta || cuenta.cuentaId}".\n\nLa venta NO se canceló y no se modificó nada. Revisa la cuenta elegida e inténtalo de nuevo.`);
+            return;
+        }
     }
 
-    const apartados = StorageService.get("apartados", []);
-    const aIdx = apartados.findIndex(a => a.folio === ctx.folio);
-    if (aIdx >= 0) {
-        apartados[aIdx].estado = 'Cancelado';
-        apartados[aIdx].fechaCancelacion = _cancelIsoAhora();
-        apartados[aIdx].motivoCancelacion = motivo;
-        StorageService.set("apartados", apartados);
-    }
+    // 3) Reversas (con compensación del reembolso si algo falla a medias)
+    let reversas;
+    try {
+        reversas = (() => {
+            const ventas = StorageService.get("ventasRegistradas", []);
+            const vIdx = ventas.findIndex(v => v.folio === ctx.folio);
+            if (vIdx >= 0) {
+                ventas[vIdx].estado = 'Cancelada';
+                ventas[vIdx].estatus = 'Cancelada';
+                ventas[vIdx].fechaCancelacion = _cancelIsoAhora();
+                ventas[vIdx].motivoCancelacion = motivo;
+                StorageService.set("ventasRegistradas", ventas);
+            }
 
-    let pagares = StorageService.get("pagaresSistema", []);
-    pagares = pagares.map(p => p.folio === ctx.folio ? { ...p, estado: 'Cancelado', nota: 'Cancelado por cancelación de venta' } : p);
-    StorageService.set("pagaresSistema", pagares);
+            // 🛡️ Igual patrón que en los puntos anteriores: se elimina por id con
+            // removeAtomo (transacción real), nunca subiendo el arreglo filtrado
+            // completo. _cancelLimpiarPendientesRelacionados ya cubre el match por
+            // folio; aquí solo hace falta cubrir además el caso de venir señalada por
+            // índice (pendienteIndex), que puede no traer folio identificable.
+            const pendientes = StorageService.get("ventasPendientes", []);
+            pendientes.forEach((p, idx) => {
+                const coincide = idx === ctx.pendienteIndex || p.datosVenta?.folio === ctx.folio || p.args?.[5] === ctx.folio;
+                if (!coincide) return;
+                const idVal = p.idCuarentena || p.id;
+                if (idVal) StorageService.removeAtomo("ventasPendientes", idVal);
+            });
+            _cancelLimpiarPendientesRelacionados(ctx.folio, motivo);
 
-    const salidas = StorageService.get("salidasPendientesVenta", []).map(s => s.folioVenta === ctx.folio ? { ...s, estatus: 'Cancelado', motivoCancelacion: motivo, fechaCancelacion: _cancelIsoAhora() } : s);
-    StorageService.set("salidasPendientesVenta", salidas);
-    if (typeof window.liberarReservasPorFolio === 'function') {
-        window.liberarReservasPorFolio(ctx.folio, `Cancelación de venta: ${motivo}`);
-    }
-    const reqs = StorageService.get("requisicionesCompra", []).map(r => r.folioVenta === ctx.folio ? { ...r, estatus: 'Cancelada', motivoCancelacion: motivo } : r);
-    StorageService.set("requisicionesCompra", reqs);
+            const cuentas = StorageService.get("cuentasPorCobrar", []);
+            const cIdx = cuentas.findIndex(c => c.folio === ctx.folio);
+            if (cIdx >= 0) {
+                cuentas[cIdx].estado = 'Cancelado';
+                cuentas[cIdx].saldoActual = 0;
+                cuentas[cIdx].fechaCancelacion = _cancelIsoAhora();
+                cuentas[cIdx].motivoCancelacion = motivo;
+                (cuentas[cIdx].abonos || []).forEach(a => a.canceladoPorVenta = true);
+                StorageService.set("cuentasPorCobrar", cuentas);
+            }
 
-    const articulosReingresados = _cancelReingresarInventarioPorVenta(ctx.folio, motivo, ctx.condicionesArticulos || null);
-    const reversaConsignacion = _cancelReversarConsignacionPorVenta(ctx.folio, motivo);
-    const cuponesAnulados = _cancelAnularCuponesEnFolio(ctx.folio, motivo);
-    if (cuponesAnulados.cuponesAfectados > 0 && typeof notificarBovedaAutorizacion === 'function') {
-        notificarBovedaAutorizacion({
-            tipo: 'cuponAnuladoPorCancelacion',
-            titulo: '🎟️ Cupón anulado por cancelación de venta',
-            cuerpo: `Folio ${ctx.folio} (${ctx.cliente}): se anuló ${dinero(cuponesAnulados.montoAnulado)} de cupón (${cuponesAnulados.codigos.join(', ')}) al cancelar la venta. No se restauró ni se devolvió en efectivo.`
-        }).catch(() => {});
+            const apartados = StorageService.get("apartados", []);
+            const aIdx = apartados.findIndex(a => a.folio === ctx.folio);
+            if (aIdx >= 0) {
+                apartados[aIdx].estado = 'Cancelado';
+                apartados[aIdx].fechaCancelacion = _cancelIsoAhora();
+                apartados[aIdx].motivoCancelacion = motivo;
+                StorageService.set("apartados", apartados);
+            }
+
+            let pagares = StorageService.get("pagaresSistema", []);
+            // Solo se guarda si el folio tiene pagarés (contado/apartado no): un set() sin
+            // cambios igual escribe el documento-meta de la tabla y avisa a los demás equipos.
+            if (pagares.some(p => p.folio === ctx.folio)) {
+                pagares = pagares.map(p => p.folio === ctx.folio ? { ...p, estado: 'Cancelado', nota: 'Cancelado por cancelación de venta' } : p);
+                StorageService.set("pagaresSistema", pagares);
+            }
+
+            const salidasAntes = StorageService.get("salidasPendientesVenta", []);
+            if (salidasAntes.some(s => s.folioVenta === ctx.folio)) {
+                const salidas = salidasAntes.map(s => s.folioVenta === ctx.folio ? { ...s, estatus: 'Cancelado', motivoCancelacion: motivo, fechaCancelacion: _cancelIsoAhora() } : s);
+                StorageService.set("salidasPendientesVenta", salidas);
+            }
+            if (typeof window.liberarReservasPorFolio === 'function') {
+                window.liberarReservasPorFolio(ctx.folio, `Cancelación de venta: ${motivo}`);
+            }
+            const reqsAntes = StorageService.get("requisicionesCompra", []);
+            if (reqsAntes.some(r => r.folioVenta === ctx.folio)) {
+                const reqs = reqsAntes.map(r => r.folioVenta === ctx.folio ? { ...r, estatus: 'Cancelada', motivoCancelacion: motivo } : r);
+                StorageService.set("requisicionesCompra", reqs);
+            }
+
+            const articulosReingresados = _cancelReingresarInventarioPorVenta(ctx.folio, motivo, ctx.condicionesArticulos || null);
+            const reversaConsignacion = _cancelReversarConsignacionPorVenta(ctx.folio, motivo);
+            const cuponesAnulados = _cancelAnularCuponesEnFolio(ctx.folio, motivo);
+            if (cuponesAnulados.cuponesAfectados > 0 && typeof notificarBovedaAutorizacion === 'function') {
+                notificarBovedaAutorizacion({
+                    tipo: 'cuponAnuladoPorCancelacion',
+                    titulo: '🎟️ Cupón anulado por cancelación de venta',
+                    cuerpo: `Folio ${ctx.folio} (${ctx.cliente}): se anuló ${dinero(cuponesAnulados.montoAnulado)} de cupón (${cuponesAnulados.codigos.join(', ')}) al cancelar la venta. No se restauró ni se devolvió en efectivo.`
+                }).catch(() => {});
+            }
+            // Se marcan los ingresos de TODAS las referencias del folio: el de la venta
+            // (enganche/contado, VENTA-), los abonos de crédito (ABONO-) y los de apartado
+            // (ABN-APT-). Antes solo se marcaba VENTA-, y los abonos seguían viéndose como
+            // ingresos vigentes en reportes de crédito y en la auditoría de abonos.
+            const movimientosOrigenMarcados = ['VENTA-', 'ABONO-', 'ABN-APT-'].reduce((total, pref) => total + (_cancelMarcarMovimientosOrigen({
+                folio: ctx.folio,
+                referenciaBase: `${pref}${ctx.folio}`,
+                motivo,
+                tipoCancelacion: 'venta'
+            }) || 0), 0);
+            return { articulosReingresados, reversaConsignacion, cuponesAnulados, movimientosOrigenMarcados };
+        })();
+    } catch (err) {
+        console.error('[cancelación de venta] falló a media operación:', err);
+        let compensado = false;
+        if (registrarMovimientoReembolso && typeof window._ingresarCuenta === 'function') {
+            compensado = window._ingresarCuenta({
+                monto: ctx.monto,
+                cuentaId: cuenta.cuentaId,
+                etiqueta: cuenta.etiqueta,
+                concepto: `Reversa de devolución por cancelación fallida de venta ${ctx.folio}`,
+                referencia: `REVERSA-CANCEL-VENTA-${ctx.folio}`,
+                fecha: _cancelIsoAhora()
+            }) !== false;
+        }
+        if (window.AuditService?.log) {
+            window.AuditService.log({ accion: 'VENTA_CANCELACION_FALLIDA', modulo: 'Ventas', entidad: 'venta', entidadId: ctx.folio, detalle: `Falló a media cancelación: ${err?.message || err}. ${registrarMovimientoReembolso ? (compensado ? 'Se reversó la devolución con un ingreso.' : 'NO se pudo reversar la devolución: revisar caja.') : ''}`.trim(), monto: ctx.monto, severidad: 'riesgo', datos: { compensado, cuenta: cuenta.etiqueta } });
+        }
+        alert(`⚠️ La cancelación de ${ctx.folio} falló a media operación.\n${registrarMovimientoReembolso ? (compensado ? 'La devolución de dinero se reversó con un ingreso en la misma cuenta.' : 'No se pudo reversar la devolución de dinero: revisa la caja.') : ''}\n\nRevisa el estado de ese folio antes de volver a intentarlo.`);
+        _cancelVentaCerrarYRefrescar();
+        return;
     }
-    const registrarMovimientoReembolso = devolverDinero && (ctx.origen !== 'cuarentena' || _cancelTieneIngresoCaja(ctx.folio));
-    const movimientosOrigenMarcados = _cancelMarcarMovimientosOrigen({
-        folio: ctx.folio,
-        referenciaBase: `VENTA-${ctx.folio}`,
-        motivo,
-        tipoCancelacion: 'venta'
-    });
-    const reembolsoOk = _cancelRegistrarReembolso({
-        monto: ctx.monto,
-        cuentaId: cuenta.cuentaId,
-        etiqueta: cuenta.etiqueta,
-        concepto: `Devolución por cancelación de venta ${ctx.folio}`,
-        referencia: `CANCEL-VENTA-${ctx.folio}`,
-        clienteNombre: ctx.cliente,
-        tipo: 'Cancelación de venta',
-        motivo,
-        emitirComprobante: emitir,
-        registrarMovimiento: registrarMovimientoReembolso
-    });
-    _cancelRegistrarHistorial({ tipo: 'venta', folio: ctx.folio, origen: ctx.origen, clienteNombre: ctx.cliente, montoDevuelto: devolverDinero ? ctx.monto : 0, movimientoCajaRegistrado: registrarMovimientoReembolso && reembolsoOk, movimientosOrigenMarcados, motivo, articulosReingresados, reversaConsignacion, cuponesAnulados });
+    const { articulosReingresados, reversaConsignacion, cuponesAnulados, movimientosOrigenMarcados } = reversas;
+
+    // 4) Comprobante, comisiones, historial y auditoría
+    if (registrarMovimientoReembolso && emitir) {
+        try {
+            generarComprobanteDevolucionCancelacion({ tipo: 'Cancelación de venta', referencia: `CANCEL-VENTA-${ctx.folio}`, clienteNombre: ctx.cliente, monto: ctx.monto, cuenta: cuenta.etiqueta, motivo });
+        } catch (e) { console.error('No se pudo emitir el comprobante de devolución:', e); }
+    }
+    const comisiones = typeof window.anularComisionesDeVenta === 'function'
+        ? window.anularComisionesDeVenta(ctx.folio, motivo)
+        : { anuladas: 0, montoAnulado: 0, yaPagadas: 0, montoPagado: 0 };
+    _cancelRegistrarHistorial({ tipo: 'venta', folio: ctx.folio, origen: ctx.origen, clienteNombre: ctx.cliente, montoDevuelto: devolverDinero ? ctx.monto : 0, movimientoCajaRegistrado: registrarMovimientoReembolso && reembolsoOk === true, movimientosOrigenMarcados, motivo, articulosReingresados, reversaConsignacion, cuponesAnulados, comisiones });
     if (window.AuditService?.log) {
         window.AuditService.log({
             accion: 'VENTA_CANCELADA',
@@ -7642,22 +7744,31 @@ window.ejecutarCancelacionVenta = function() {
             datos: {
                 origen: ctx.origen,
                 cliente: ctx.cliente,
-                reembolsoRegistrado: registrarMovimientoReembolso && reembolsoOk,
+                reembolsoRegistrado: registrarMovimientoReembolso && reembolsoOk === true,
                 movimientosOrigenMarcados,
                 articulosReingresados,
                 reversaConsignacion,
-                cuponesAnulados
+                cuponesAnulados,
+                comisiones
             }
         });
     }
 
+    window._cancelacionActual = null;
     document.querySelector('[data-modal="cancelacion-modal"]')?.remove();
-    alert(`Venta cancelada. Se aplicaron reversas de caja, cartera, pagarés e inventario entregado.${cuponesAnulados.cuponesAfectados > 0 ? `\n\n🎟️ Se anuló ${dinero(cuponesAnulados.montoAnulado)} de cupón (${cuponesAnulados.codigos.join(', ')}) -- no se restauró ni se devolvió en efectivo.` : ''}`);
+    const partes = ['Venta cancelada.'];
+    if (registrarMovimientoReembolso) partes.push(`Devolución de ${dinero(ctx.monto)} registrada desde ${cuenta.etiqueta || cuenta.cuentaId}.`);
+    else if (Number(ctx.monto || 0) > 0) partes.push(`No se registró devolución de dinero (${dinero(ctx.monto)} cobrados).`);
+    partes.push('Se revirtieron cartera, pagarés e inventario entregado.');
+    if (cuponesAnulados.cuponesAfectados > 0) partes.push(`\n🎟️ Se anuló ${dinero(cuponesAnulados.montoAnulado)} de cupón (${cuponesAnulados.codigos.join(', ')}) -- no se restauró ni se devolvió en efectivo.`);
+    if (comisiones.anuladas > 0) partes.push(`\n💼 Se anuló la comisión pendiente del vendedor (${dinero(comisiones.montoAnulado)}).`);
+    if (comisiones.yaPagadas > 0) partes.push(`\n⚠️ La comisión (${dinero(comisiones.montoPagado)}) ya se había pagado al vendedor: quedó marcada para revisión.`);
+    alert(partes.join(' '));
     if (reversaConsignacion.reversadas || reversaConsignacion.revision) {
         alert(`Consignacion: ${reversaConsignacion.reversadas} reversa(s) aplicada(s). ${reversaConsignacion.revision ? reversaConsignacion.revision + ' queda(n) para revision porque ya hubo pago real al proveedor.' : ''}`);
     }
     renderCancelaciones('venta');
-};
+}
 
 window.abrirModalCancelarAbono = function(origen, folio, index) {
     const cuenta = origen === 'credito'
