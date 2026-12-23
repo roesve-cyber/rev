@@ -50,6 +50,7 @@
         const hallazgos = [];
         const agrega = (tipo, folio, m, ab, extra) => hallazgos.push({
             tipo, folio, movId: m ? m.id : null,
+            idOp: ab ? String(ab.idOperacion || ab.idCuarentena || ab.id || '') : (m ? String(m.idOperacion || '') : ''),
             cuentaMov: m ? (m.etiquetaCuenta || m.cuenta) : '', cuentaAbono: ab ? (ab.etiquetaCuenta || ab.cuentaId) : '',
             montoMov: m ? num(m.monto) : null, montoAbono: ab ? num(ab.monto) : null, detalle: extra || ''
         });
@@ -111,7 +112,7 @@
                 <td style="padding:8px;">${esc(TXT[x.tipo])}</td>
                 <td style="padding:8px;">${esc(x.cuentaMov || '—')}${x.cuentaAbono && x.cuentaAbono !== x.cuentaMov ? ` <span style="color:#64748b">(abono: ${esc(x.cuentaAbono)})</span>` : ''}</td>
                 <td style="padding:8px;text-align:right;">${x.montoMov != null ? dinero(x.montoMov) : '—'}${x.montoAbono != null && x.montoAbono !== x.montoMov ? ` <span style="color:#64748b">(abono: ${dinero(x.montoAbono)})</span>` : ''}</td>
-                <td style="padding:8px;color:#64748b;">${esc(x.detalle)}</td>
+                <td style="padding:8px;color:#64748b;">${esc(x.detalle)}${x.tipo === 'sin-movimiento' && x.idOp ? `<button data-folio="${esc(x.folio)}" data-idop="${esc(x.idOp)}" onclick="_consistenciaAbonosRestaurar(this.dataset.folio, this.dataset.idop)" style="border:none;background:#0f766e;color:#fff;border-radius:8px;padding:6px 10px;cursor:pointer;font-weight:bold;white-space:nowrap;">↩️ Restaurar en caja</button>` : ''}</td>
             </tr>`).join('')
             : `<tr><td colspan="5" style="padding:24px;text-align:center;color:#166534;font-weight:bold;">✅ Todos los abonos cuadran con caja</td></tr>`;
         document.body.insertAdjacentHTML('beforeend', `
@@ -140,6 +141,55 @@
         }
         alert('Listo. Recarga la app para ver los saldos actualizados.');
         window.abrirAuditoriaConsistenciaAbonos();
+    };
+
+    // ── Restaurar el ingreso de un abono que perdió su movimiento de caja ──
+    // Usa la MISMA función que un abono normal (_ingresarCuenta): deja el movimiento
+    // (referencia ABONO-<folio>, mismo idOperacion y fecha del abono) y suma el monto al saldo
+    // de la cuenta. Revisa de nuevo que de verdad falte el movimiento antes de escribir.
+    function saldoDe(cuentaId) {
+        const id = String(cuentaId);
+        const c = leer('cuentasEfectivo').find((x) => String(x.id) === id) || leer('cuentas-bancarias').find((x) => String(x.id) === id || String(x.banco) === id);
+        return c ? num(c.saldo) : null;
+    }
+    let restaurando = false;
+    window._consistenciaAbonosRestaurar = function (folio, idOp) {
+        if (restaurando) return;
+        if (!esAdmin()) return alert('Solo administradores.');
+        if (typeof window._ingresarCuenta !== 'function') return alert('El módulo de caja no está disponible. No se registró nada.');
+        const c = leer('cuentasPorCobrar').find((x) => String(x.folio) === String(folio));
+        const ab = c && (c.abonos || []).filter(vigente).find((a) => String(a.idOperacion || a.idCuarentena || a.id || '') === String(idOp));
+        if (!ab) return alert('Ese abono ya no existe o está cancelado en la cuenta. No se registró nada.');
+        const yaTiene = leer('movimientosCaja').some((m) => String(m.referencia || '') === `ABONO-${folio}` && String(m.tipo || '').toLowerCase() === 'ingreso' && !m.reversadoCancelacion && String(m.idOperacion) === String(idOp));
+        if (yaTiene) return alert('Ese abono ya tiene su movimiento en caja. No se registró nada.');
+        const cuentaId = String(ab.cuentaId || ab.medioPago || 'efectivo');
+        const monto = num(ab.monto);
+        if (!(monto > 0)) return alert('El abono no tiene un monto válido. No se registró nada.');
+        const cliente = c.nombre || c.clienteNombre || '';
+        const etiqueta = ab.etiquetaCuenta || cuentaId;
+        const fecha = ab.fechaAbonoIso || ab.fecha;
+        const saldo = saldoDe(cuentaId);
+        const lineaSaldo = saldo !== null ? `\nSaldo actual de la cuenta: ${dinero(saldo)} → quedará en ${dinero(saldo + monto)}` : '';
+        if (!confirm(`Se registrará en caja el ingreso de este abono:\n\nFolio: ${folio}\nCliente: ${cliente}\nMonto: ${dinero(monto)}\nCuenta: ${etiqueta}\nFecha del abono: ${String(fecha).slice(0, 10)}${lineaSaldo}\n\nEsto SUMA ${dinero(monto)} al saldo de la cuenta y deja el movimiento en caja y corte. Hazlo solo si ese dinero sí se recibió y el saldo todavía no lo incluye.\n\n¿Continuar?`)) return;
+        restaurando = true;
+        try {
+            const idOperacion = String(Number(idOp)) === String(idOp) ? Number(idOp) : idOp;
+            const ok = window._ingresarCuenta({
+                monto, cuentaId, etiqueta,
+                concepto: `Abono a ${cliente} - ${folio}`,
+                referencia: `ABONO-${folio}`,
+                fecha, idOperacion,
+                grupoConciliacion: ab.grupoConciliacion || '',
+                referenciaBancaria: ab.referenciaBancaria || '',
+                foliosGrupo: ab.grupoConciliacion ? [folio] : []
+            });
+            if (!ok) return alert('No se pudo registrar el ingreso en caja (revisa que la cuenta exista). No se guardó nada.');
+            if (window.AuditService?.log) {
+                window.AuditService.log({ accion: 'RESTAURAR_MOVIMIENTO_ABONO', modulo: 'Auditoría', entidad: 'MovimientoCaja', entidadId: folio, detalle: `Se restauró el ingreso de ${dinero(monto)} del abono ${idOp} (${etiqueta}).`, monto, severidad: 'riesgo', datos: { folio, idOperacion: String(idOp), cuentaId, saldoAntes: saldo, saldoDespues: saldo !== null ? saldo + monto : null } });
+            }
+            alert(`✅ Ingreso de ${dinero(monto)} restaurado en ${etiqueta}.`);
+            window.abrirAuditoriaConsistenciaAbonos();
+        } finally { restaurando = false; }
     };
 
     // ── Aviso automático (solo admin, sin bloquear nada) ─────────────
