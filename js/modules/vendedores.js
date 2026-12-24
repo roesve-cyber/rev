@@ -1631,13 +1631,25 @@ function _bonoMigCalcular(c) {
 function _bonoConfig() {
     const c = StorageService.get('configBonoCuentaSaldada', null);
     const n = (c && c.porcentajeUtilidad != null) ? Number(c.porcentajeUtilidad) : NaN;
-    return { porcentaje: Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : BONO_SALDADA_PCT_DEFECTO };
+    return {
+        porcentaje: Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : BONO_SALDADA_PCT_DEFECTO,
+        vendedorMigId: (c && c.vendedorMigId != null && c.vendedorMigId !== '') ? c.vendedorMigId : null
+    };
+}
+
+// Vendedor al que se le atribuyen las cuentas MIG que no tienen vendedor (sin escribir en cada cuenta):
+// el elegido en "Vendedor de las MIG"; si no hay uno elegido y solo existe UN vendedor activo, ese.
+function _bonoVendedorMigId() {
+    const activos = StorageService.get('vendedores', []).filter(v => v.activo !== false);
+    const elegido = _bonoConfig().vendedorMigId;
+    if (elegido != null && activos.some(v => String(v.id) === String(elegido))) return elegido;
+    return activos.length === 1 ? activos[0].id : null;
 }
 
 function _bonoGuardarPct(valor) {
     const n = parseFloat(valor);
     const pct = Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : BONO_SALDADA_PCT_DEFECTO;
-    StorageService.set('configBonoCuentaSaldada', { porcentajeUtilidad: pct });
+    StorageService.set('configBonoCuentaSaldada', { ...(StorageService.get('configBonoCuentaSaldada', null) || {}), porcentajeUtilidad: pct });
     renderBonoCuentaSaldada();
 }
 
@@ -1650,7 +1662,9 @@ function _bonoFiltros() {
     const st = window._comisionesVendedoresState;
     if (!st.bonoFiltros) {
         const hoy = _comAbonoFechaISO('');
-        st.bonoFiltros = { desde: hoy.slice(0, 8) + '01', hasta: hoy, vendedor: '' };
+        // Sin fecha inicial: un bono pendiente de pagar no debe desaparecer de la vista al cambiar el mes.
+        // El filtro "Saldadas desde" sigue disponible para acotar.
+        st.bonoFiltros = { desde: '', hasta: hoy, vendedor: '' };
     }
     return st.bonoFiltros;
 }
@@ -1982,13 +1996,14 @@ function calcularBonosCuentaSaldada(filtros) {
         // Cuentas MIG: 2% de la venta con tope, sin costo ni comisión de venta.
         if (_bonoEsMig(c)) {
             const fsMig = _bonoFechaSaldada(c);
-            if (c.vendedorId == null || c.vendedorId === '') { if (enRango(fsMig)) migSinVendedor++; return; }
-            if (!enVend(c.vendedorId) || !enRango(fsMig)) return;
+            const vidMig = (c.vendedorId != null && c.vendedorId !== '') ? c.vendedorId : _bonoVendedorMigId();
+            if (vidMig == null) { if (enRango(fsMig)) migSinVendedor++; return; }
+            if (!enVend(vidMig) || !enRango(fsMig)) return;
             const mm = _bonoMigCalcular(c);
             if (mm.monto <= 0.005) { sinBono++; return; }
-            const vm = vendedores.find(x => String(x.id) === String(c.vendedorId));
+            const vm = vendedores.find(x => String(x.id) === String(vidMig));
             pendientes.push({
-                id: `BONO-${c.folio}`, folioCXC: c.folio, vendedorId: c.vendedorId, vendedorNombre: vm ? vm.nombre : (c.vendedorNombre || 'Vendedor'),
+                id: `BONO-${c.folio}`, folioCXC: c.folio, vendedorId: vidMig, vendedorNombre: vm ? vm.nombre : (c.vendedorNombre || 'Vendedor'),
                 clienteNombre: (typeof window._cxcNombreClienteVigente === 'function' ? window._cxcNombreClienteVigente(c) : '') || c.nombre || c.clienteNombre || '',
                 articulos: c.articulos || [], fechaSaldada: fsMig, costo: 0, utilidad: 0, cobrado: 0,
                 comisionPagada: 0, totalComision: mm.monto, porcentaje: BONO_MIG_PCT, monto: mm.monto, sinReserva: true,
@@ -2129,7 +2144,7 @@ function renderBonoCuentaSaldada() {
         r.sinBono > 0 ? `${r.sinBono} cuenta(s) saldada(s) del rango no dejan bono: la comisión de venta ya cubre el ${cfg.porcentaje}% de la utilidad cobrada.` : '',
         r.sinCosto > 0 ? `${r.sinCosto} cuenta(s) no se pueden calcular porque sus productos no tienen costo capturado.` : '',
         r.sinComision > 0 ? `${r.sinComision} cuenta(s) saldada(s) del rango no tienen comisión de venta registrada, por eso no se ofrecen.` : '',
-        r.migSinVendedor > 0 ? `${r.migSinVendedor} cuenta(s) MIG saldada(s) del rango no tienen vendedor asignado, por eso no se ofrecen. Usa "Asignar vendedor a las MIG".` : ''
+        r.migSinVendedor > 0 ? `${r.migSinVendedor} cuenta(s) MIG saldada(s) del rango no tienen vendedor y no hay un vendedor de las MIG definido, por eso no se ofrecen. Usa "Vendedor de las MIG".` : ''
     ].filter(Boolean).map(t => `<p style="margin:0 0 8px;font-size:12px;color:#92400e;">${t}</p>`).join('');
 
     const inp = 'padding:8px;border:1px solid #d1d5db;border-radius:6px;margin-top:4px;';
@@ -2145,7 +2160,7 @@ function renderBonoCuentaSaldada() {
             <option value="">Todos</option>
             ${vendedores.map(v => `<option value="${v.id}" ${String(f.vendedor) === String(v.id) ? 'selected' : ''}>${_vendEsc(v.nombre)}</option>`).join('')}
           </select></div>
-        ${esAdmin ? `<button onclick="abrirModalAsignarVendedorMig()" title="Asigna un vendedor a las cuentas MIG que no tienen (para que entren al bono de 2% con tope)." style="padding:8px 12px;background:#ccfbf1;color:#0f766e;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">🔗 Asignar vendedor a las MIG</button>` : ''}
+        ${esAdmin ? `<button onclick="abrirModalVendedorMig()" title="Define a quién se atribuye el bono (2% con tope) de las cuentas MIG sin vendedor." style="padding:8px 12px;background:#ccfbf1;color:#0f766e;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">🔗 Vendedor de las MIG</button>` : ''}
         ${esAdmin ? `<button onclick="generarReservasCarteraVigente()" title="Crea la reserva de las cuentas a crédito vigentes que no la tienen (se devenga con la fecha de hoy)." style="padding:8px 12px;background:#ede9fe;color:#5b21b6;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">🧾 Reservar cartera vigente</button>` : ''}
       </div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px;">
@@ -2317,63 +2332,47 @@ window.calcularProyeccionComisionVenta = function (p) {
     }
 };
 
-// 🔗 Asigna un vendedor a las cuentas MIG vigentes que no tienen (una sola vez; solo Admin).
-// Sin vendedor no entran al bono de 2% con tope. No toca cuentas canceladas ni que ya tengan vendedor.
-function _bonoMigSinVendedor() {
-    return StorageService.get('cuentasPorCobrar', []).filter(c => _bonoEsMig(c) && !_bonoCuentaCancelada(c) && (c.vendedorId == null || c.vendedorId === ''));
-}
-
-function abrirModalAsignarVendedorMig() {
-    if (typeof _esAdmin !== 'function' || !_esAdmin()) return alert('⛔ Solo Administradores pueden asignar vendedor a las cuentas MIG.');
-    const sin = _bonoMigSinVendedor();
-    if (!sin.length) return alert('Todas las cuentas MIG vigentes ya tienen vendedor.');
+// 🔗 Vendedor de las MIG: a quién se le atribuye el bono de las cuentas MIG que no tienen vendedor.
+// Se guarda UNA sola vez en la configuración (no se escribe en cada cuenta). Si solo hay un vendedor
+// activo, se usa automáticamente aunque no se haya elegido.
+function abrirModalVendedorMig() {
+    if (typeof _esAdmin !== 'function' || !_esAdmin()) return alert('⛔ Solo Administradores.');
     const vendedores = StorageService.get('vendedores', []).filter(v => v.activo !== false);
     if (!vendedores.length) return alert('No hay vendedores activos.');
-    const saldadas = sin.filter(c => c.estado === 'Saldado').length;
-    document.querySelector('[data-modal="asignar-vendedor-mig"]')?.remove();
+    const actual = _bonoVendedorMigId();
+    document.querySelector('[data-modal="vendedor-mig"]')?.remove();
     document.body.insertAdjacentHTML('beforeend', `
-    <div data-modal="asignar-vendedor-mig" style="position:fixed;inset:0;background:rgba(0,0,0,0.7);z-index:8000;display:flex;justify-content:center;align-items:center;padding:16px;">
+    <div data-modal="vendedor-mig" style="position:fixed;inset:0;background:rgba(0,0,0,0.7);z-index:8000;display:flex;justify-content:center;align-items:center;padding:16px;">
       <div style="background:white;padding:26px;border-radius:12px;width:100%;max-width:420px;">
-        <h2 style="margin-top:0;color:#0f766e;">🔗 Asignar vendedor a las MIG</h2>
-        <p style="font-size:14px;color:#4b5563;">Hay <strong>${sin.length}</strong> cuenta(s) MIG sin vendedor (${saldadas} saldadas, ${sin.length - saldadas} pendientes). Su bono será <strong>${BONO_MIG_PCT}% de la venta con tope de ${dinero(BONO_MIG_TOPE)}</strong> por cuenta, al saldarse. No se generan comisiones ni reservas por esta asignación.</p>
+        <h2 style="margin-top:0;color:#0f766e;">🔗 Vendedor de las MIG</h2>
+        <p style="font-size:14px;color:#4b5563;">Las cuentas MIG sin vendedor cuentan automáticamente como de este vendedor. Su bono es <strong>${BONO_MIG_PCT}% de la venta con tope de ${dinero(BONO_MIG_TOPE)}</strong> por cuenta, al saldarse. Las cuentas normales sin vendedor no entran al bono.</p>
         <label style="font-weight:bold;font-size:13px;color:#374151;display:block;margin-bottom:5px;">VENDEDOR</label>
         <select id="migVendedorSel" style="width:100%;padding:10px;border:1px solid #d1d5db;border-radius:6px;margin-bottom:18px;">
-          ${vendedores.map(v => `<option value="${_vendEsc(v.id)}">${_vendEsc(v.nombre)}</option>`).join('')}
+          ${vendedores.map(v => `<option value="${_vendEsc(v.id)}" ${String(v.id) === String(actual) ? 'selected' : ''}>${_vendEsc(v.nombre)}</option>`).join('')}
         </select>
         <div style="display:flex;gap:10px;">
-          <button onclick="ejecutarAsignarVendedorMig()" style="flex:1;padding:12px;background:#0f766e;color:white;border:none;border-radius:6px;cursor:pointer;font-weight:bold;">✅ Asignar</button>
-          <button onclick="document.querySelector('[data-modal=&quot;asignar-vendedor-mig&quot;]').remove()" style="flex:1;padding:12px;background:#e5e7eb;color:#4b5563;border:none;border-radius:6px;cursor:pointer;font-weight:bold;">✕ Cancelar</button>
+          <button onclick="guardarVendedorMig()" style="flex:1;padding:12px;background:#0f766e;color:white;border:none;border-radius:6px;cursor:pointer;font-weight:bold;">✅ Guardar</button>
+          <button onclick="document.querySelector('[data-modal=&quot;vendedor-mig&quot;]').remove()" style="flex:1;padding:12px;background:#e5e7eb;color:#4b5563;border:none;border-radius:6px;cursor:pointer;font-weight:bold;">✕ Cancelar</button>
         </div>
       </div>
     </div>`);
 }
 
-function ejecutarAsignarVendedorMig() {
+function guardarVendedorMig() {
     if (typeof _esAdmin !== 'function' || !_esAdmin()) return alert('⛔ Solo Administradores.');
     const id = document.getElementById('migVendedorSel')?.value;
     const v = StorageService.get('vendedores', []).find(x => String(x.id) === String(id));
     if (!v) return alert('Vendedor no encontrado.');
-    // Se vuelve a leer justo ahora y solo se toca lo que sigue sin vendedor (set() sube solo los registros cambiados).
-    let n = 0;
-    const nuevas = StorageService.get('cuentasPorCobrar', []).map(c => {
-        if (_bonoEsMig(c) && !_bonoCuentaCancelada(c) && (c.vendedorId == null || c.vendedorId === '')) { n++; return { ...c, vendedorId: v.id, vendedorNombre: v.nombre }; }
-        return c;
-    });
-    if (!n) { document.querySelector('[data-modal="asignar-vendedor-mig"]')?.remove(); return alert('No había cuentas MIG sin vendedor.'); }
-    StorageService.set('cuentasPorCobrar', nuevas);
+    StorageService.set('configBonoCuentaSaldada', { ...(StorageService.get('configBonoCuentaSaldada', null) || {}), vendedorMigId: v.id });
     if (window.AuditService?.log) {
-        window.AuditService.log({
-            accion: 'MIG_VENDEDOR_ASIGNADO', modulo: 'Vendedores', entidad: 'cuentasPorCobrar', entidadId: 'MIG',
-            detalle: `Se asignó ${v.nombre} a ${n} cuenta(s) MIG sin vendedor.`, severidad: 'info', datos: { vendedorId: v.id, cuentas: n }
-        });
+        window.AuditService.log({ accion: 'MIG_VENDEDOR_DEFINIDO', modulo: 'Vendedores', entidad: 'configBonoCuentaSaldada', entidadId: 'MIG', detalle: `Vendedor de las cuentas MIG: ${v.nombre}.`, severidad: 'info', datos: { vendedorId: v.id } });
     }
-    document.querySelector('[data-modal="asignar-vendedor-mig"]')?.remove();
-    alert(`✅ ${n} cuenta(s) MIG asignadas a ${v.nombre}.`);
+    document.querySelector('[data-modal="vendedor-mig"]')?.remove();
     renderBonoCuentaSaldada();
 }
 
-window.abrirModalAsignarVendedorMig = abrirModalAsignarVendedorMig;
-window.ejecutarAsignarVendedorMig = ejecutarAsignarVendedorMig;
+window.abrirModalVendedorMig = abrirModalVendedorMig;
+window.guardarVendedorMig = guardarVendedorMig;
 window.renderComisionesPendientes = renderComisionesPendientes;
 window._actualizarFiltroHistorialComisiones = _actualizarFiltroHistorialComisiones;
 window._limpiarFiltroHistorialComisiones = _limpiarFiltroHistorialComisiones;
