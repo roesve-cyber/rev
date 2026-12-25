@@ -2160,6 +2160,7 @@ function renderBonoCuentaSaldada() {
             <option value="">Todos</option>
             ${vendedores.map(v => `<option value="${v.id}" ${String(f.vendedor) === String(v.id) ? 'selected' : ''}>${_vendEsc(v.nombre)}</option>`).join('')}
           </select></div>
+        ${esAdmin ? `<button onclick="abrirModalCorteBonosSaldadas()" title="Da por pagados los bonos de todas las cuentas ya saldadas hasta hoy (sin mover dinero)." style="padding:8px 12px;background:#fef3c7;color:#92400e;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">🧾 Dar por pagadas las saldadas a hoy</button>` : ''}
         ${esAdmin ? `<button onclick="abrirModalVendedorMig()" title="Define a quién se atribuye el bono (2% con tope) de las cuentas MIG sin vendedor." style="padding:8px 12px;background:#ccfbf1;color:#0f766e;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">🔗 Vendedor de las MIG</button>` : ''}
         ${esAdmin ? `<button onclick="generarReservasCarteraVigente()" title="Crea la reserva de las cuentas a crédito vigentes que no la tienen (se devenga con la fecha de hoy)." style="padding:8px 12px;background:#ede9fe;color:#5b21b6;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">🧾 Reservar cartera vigente</button>` : ''}
       </div>
@@ -2371,7 +2372,119 @@ function guardarVendedorMig() {
     renderBonoCuentaSaldada();
 }
 
+// 🧾 CORTE INICIAL: da por pagados los bonos de TODAS las cuentas ya saldadas hasta hoy.
+// - NO mueve dinero (sin egreso en caja) y no vuelve a registrar gasto: el que ya estaba reconocido se conserva.
+// - Cuentas que ya tenían reserva: pasan a Pagada con el monto vivo que tenían (el Estado de Resultados no cambia;
+//   el "por pagar" baja porque se da por liquidado).
+// - Cuentas sin registro (MIG, sin comisión, sin costo, sin vendedor, con bono $0, etc.): se crea un registro Pagada
+//   con monto $0 y se guarda "montoEquivalente" (lo que se habría ofrecido) solo como referencia.
+// - Desde mañana solo aparecen cuentas que se salden después de este corte. Una sola escritura por cuenta afectada.
+function _bonoCorteCalcular() {
+    const hoy = _comAbonoFechaISO('');
+    const ctx = _bonoCtx();
+    const lista = _bonoLista();
+    const porFolio = new Map(lista.map(b => [String(b.folioCXC), b]));
+    const ofrecidas = new Map(calcularBonosCuentaSaldada({ desde: '', hasta: hoy, vendedor: '' }).pendientes.map(x => [String(x.folioCXC), x]));
+    const vendedores = StorageService.get('vendedores', []);
+    const items = [];
+    Object.values(ctx.mapa).forEach(c => {
+        if (c.estado !== 'Saldado' || _bonoCuentaCancelada(c)) return;
+        const fs = _bonoFechaSaldada(c);
+        if (fs && fs > hoy) return;
+        const folio = String(c.folio);
+        const b = porFolio.get(folio);
+        if (b && (b.estado === 'Pagada' || b.estado === 'Anulada')) return;
+        const of = ofrecidas.get(folio);
+        let vid = (b && b.vendedorId != null && b.vendedorId !== '') ? b.vendedorId : ((c.vendedorId != null && c.vendedorId !== '') ? c.vendedorId : (_bonoEsMig(c) ? _bonoVendedorMigId() : null));
+        let montoBono = 0, equivalente = of ? of.monto : 0;
+        if (b) {
+            const x = _bonoVista(b, ctx);
+            montoBono = x.estadoVivo === 'Pendiente' ? _bonoRound2(x.montoVivo) : 0;
+            equivalente = montoBono;
+        }
+        const v = vendedores.find(z => String(z.id) === String(vid));
+        items.push({ cuenta: c, folio, previo: b || null, fechaSaldada: fs || hoy, vendedorId: vid, vendedorNombre: v ? v.nombre : (vid == null ? 'Sin vendedor' : 'Vendedor'), montoBono, equivalente, esMig: _bonoEsMig(c) });
+    });
+    return { hoy, items };
+}
+
+function abrirModalCorteBonosSaldadas() {
+    if (typeof _esAdmin !== 'function' || !_esAdmin()) return alert('⛔ Solo Administradores.');
+    const { hoy, items } = _bonoCorteCalcular();
+    if (!items.length) return alert('No hay cuentas saldadas con bono por dar por pagado: todo lo saldado hasta hoy ya está cerrado.');
+    const migs = items.filter(x => x.esMig).length;
+    const conReserva = items.filter(x => x.previo).length;
+    const ofrecidasHoy = items.filter(x => !x.previo && x.equivalente > 0.005);
+    const totOfrecido = _bonoRound2(ofrecidasHoy.reduce((s, x) => s + x.equivalente, 0));
+    const totReserva = _bonoRound2(items.filter(x => x.previo).reduce((s, x) => s + x.montoBono, 0));
+    document.querySelector('[data-modal="corte-bonos"]')?.remove();
+    document.body.insertAdjacentHTML('beforeend', `
+    <div data-modal="corte-bonos" style="position:fixed;inset:0;background:rgba(0,0,0,0.7);z-index:8000;display:flex;justify-content:center;align-items:center;padding:16px;">
+      <div style="background:white;padding:26px;border-radius:12px;width:100%;max-width:460px;max-height:92vh;overflow-y:auto;">
+        <h2 style="margin-top:0;color:#92400e;">🧾 Dar por pagadas las saldadas a hoy</h2>
+        <p style="font-size:14px;color:#4b5563;">Se darán por pagados los bonos de <strong>${items.length}</strong> cuenta(s) saldada(s) hasta el <strong>${_vendEsc(hoy)}</strong> (${migs} MIG, ${items.length - migs} normales), sin excepción.</p>
+        <ul style="font-size:13px;color:#374151;padding-left:18px;line-height:1.6;">
+          <li><strong>No se mueve dinero</strong> ni se registra ningún gasto nuevo.</li>
+          <li>${ofrecidasHoy.length} cuenta(s) que hoy se ofrecen por pagar (${dinero(totOfrecido)}) dejan de aparecer.</li>
+          <li>${conReserva} cuenta(s) ya tenían reserva (${dinero(totReserva)}): pasan a Pagada y baja lo "por pagar" en el balance.</li>
+          <li>Desde mañana solo aparecen las cuentas que se salden después de hoy.</li>
+        </ul>
+        <p style="font-size:12px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;padding:8px;border-radius:6px;">Queda registrado en la bitácora con lote CORTE-${_vendEsc(hoy)}. Hazlo solo si de verdad ya están cubiertas.</p>
+        <div style="display:flex;gap:10px;margin-top:14px;">
+          <button onclick="ejecutarCorteBonosSaldadas()" style="flex:1;padding:12px;background:#d97706;color:white;border:none;border-radius:6px;cursor:pointer;font-weight:bold;">✅ Dar por pagadas</button>
+          <button onclick="document.querySelector('[data-modal=&quot;corte-bonos&quot;]').remove()" style="flex:1;padding:12px;background:#e5e7eb;color:#4b5563;border:none;border-radius:6px;cursor:pointer;font-weight:bold;">✕ Cancelar</button>
+        </div>
+      </div>
+    </div>`);
+}
+
+let _corteBonosEnCurso = false;
+function ejecutarCorteBonosSaldadas() {
+    if (typeof _esAdmin !== 'function' || !_esAdmin()) return alert('⛔ Solo Administradores.');
+    if (_corteBonosEnCurso) return;
+    _corteBonosEnCurso = true;
+    try {
+        const { hoy, items } = _bonoCorteCalcular(); // se recalcula en este momento, con lo más reciente
+        if (!items.length) { document.querySelector('[data-modal="corte-bonos"]')?.remove(); return alert('No había nada pendiente por dar por pagado.'); }
+        const lote = `CORTE-${hoy}`;
+        const nota = `Dado por pagado en el corte inicial del ${hoy} (sin pago en caja).`;
+        const comunes = { esquema: 'corte_inicial', estado: 'Pagada', fechaPago: hoy, fechaCorte: hoy, lote, sinMovimientoCaja: true, cuentaPago: '', etiquetaCuentaPago: 'Corte inicial (sin pago en caja)', notaCorte: nota };
+        const actualizados = new Map();
+        const nuevos = [];
+        items.forEach(x => {
+            if (x.previo) {
+                actualizados.set(x.previo.id, { ...x.previo, ...comunes, fechaSaldada: x.fechaSaldada, montoBono: x.montoBono, montoEquivalente: x.equivalente });
+            } else {
+                nuevos.push({
+                    id: `BONO-${x.folio}`, tipo: 'cuentaSaldada', folioCXC: x.folio, vendedorId: x.vendedorId, vendedorNombre: x.vendedorNombre,
+                    clienteNombre: (typeof window._cxcNombreClienteVigente === 'function' ? window._cxcNombreClienteVigente(x.cuenta) : '') || x.cuenta.nombre || x.cuenta.clienteNombre || '',
+                    articulos: (x.cuenta.articulos || []).map(a => ({ nombre: a.nombre, cantidad: a.cantidad })),
+                    fecha: hoy, origen: 'corte_inicial', montoReserva: 0, ...comunes, fechaSaldada: x.fechaSaldada,
+                    costoMercancia: 0, utilidad: 0, cobrado: 0, comisionVenta: 0, totalComision: 0, porcentaje: 0,
+                    montoBono: 0, montoEquivalente: x.equivalente
+                });
+            }
+        });
+        const lista = _bonoLista().map(b => actualizados.get(b.id) || b).concat(nuevos);
+        StorageService.set('bonosCuentaSaldada', lista);
+        const totEquiv = _bonoRound2(items.reduce((s, x) => s + x.equivalente, 0));
+        if (window.AuditService?.log) {
+            window.AuditService.log({
+                accion: 'BONOS_SALDADAS_CORTE_INICIAL', modulo: 'Vendedores', entidad: 'bonosCuentaSaldada', entidadId: lote,
+                detalle: `Corte inicial: ${items.length} cuenta(s) saldada(s) dadas por pagadas hasta ${hoy} sin mover dinero (equivalente ${dinero(totEquiv)}).`,
+                monto: totEquiv, severidad: 'riesgo',
+                datos: { lote, cuentas: items.length, nuevos: nuevos.length, conReservaPrevia: actualizados.size, folios: items.map(x => x.folio) }
+            });
+        }
+        document.querySelector('[data-modal="corte-bonos"]')?.remove();
+        alert(`✅ Listo: ${items.length} cuenta(s) saldada(s) dadas por pagadas hasta hoy. No se movió dinero.`);
+        renderBonoCuentaSaldada();
+    } finally { _corteBonosEnCurso = false; }
+}
+
 window.abrirModalVendedorMig = abrirModalVendedorMig;
+window.abrirModalCorteBonosSaldadas = abrirModalCorteBonosSaldadas;
+window.ejecutarCorteBonosSaldadas = ejecutarCorteBonosSaldadas;
 window.guardarVendedorMig = guardarVendedorMig;
 window.renderComisionesPendientes = renderComisionesPendientes;
 window._actualizarFiltroHistorialComisiones = _actualizarFiltroHistorialComisiones;
