@@ -292,8 +292,8 @@ label.campo-label:first-child { margin-top: 0; }
       <h3>Planes de crédito</h3>
       <div id="tablaPlanesWrap"></div>
     </div>
-    <div class="bloque ambar">
-      <h3 style="color:#92400e;">➕ Plan personalizado</h3>
+    <div class="bloque ambar oculto" id="bloquePlanPersonalizado">
+      <h3 style="color:#92400e;">➕ Plan personalizado <small style="font-weight:600;">(solo admin)</small></h3>
       <div class="dos-col">
         <div>
           <label class="campo-label" for="customPlazoInput" style="color:#92400e;">Plazo (meses)</label>
@@ -421,6 +421,8 @@ function esAdmin() {
   const rol = String((sesion && sesion.rol) || '').trim().toLowerCase();
   return rol === 'admin' || rol === 'administrador';
 }
+// Plan personalizado (tasa propia) y precio editado: solo cuentan si quien opera es admin.
+function planesCustomActivos() { return (modoAvanzado && esAdmin()) ? planesCustom : []; }
 
 // ============================================================================
 // FECHA / MONEDA — mismas reglas que el resto del sistema (America/Mexico_City,
@@ -676,6 +678,8 @@ function cerrarSesionApp() {
 function actualizarUIRol() {
   const admin = esAdmin();
   document.getElementById('btnLibreAdmin').classList.toggle('oculto', !admin);
+  document.getElementById('bloquePlanPersonalizado').classList.toggle('oculto', !admin);
+  if (typeof renderCarrito === 'function') { renderCarrito(); recalcularTodo(); }
   const aviso = document.getElementById('avisoLibreBloqueado');
   aviso.classList.toggle('oculto', admin);
   if (!admin) aviso.textContent = '🔒 Cotizar productos fuera del catálogo solo lo puede hacer un administrador. Tu sesión actual es «' + ((sesion && sesion.rol) || 'sin rol') + '».';
@@ -1066,6 +1070,10 @@ function renderCarrito() {
     const margenTxt = (modoAvanzado && it.esLibre && it.costo > 0)
       ? ` · costo ${dinero(it.costo)} (${it.margen || 0}%)` : '';
     const fotoSrc = it.esLibre ? (it._imagenLocal || '') : imagenCatalogo(it.id);
+    const admin = esAdmin();
+    const editado = !!it.precioEditado && it.precioLista > 0;
+    const difPct = editado ? Math.round(((it.precio - it.precioLista) / it.precioLista) * 1000) / 10 : 0;
+    const pillEditado = editado ? ` <span class="pill p-ambar">Precio editado · lista ${dinero(it.precioLista)} (${difPct > 0 ? '+' : ''}${difPct}%)</span>` : '';
     return `
     <div class="art">
       <div class="art-l1">
@@ -1073,7 +1081,7 @@ function renderCarrito() {
           ${thumbHTML(fotoSrc)}
           <div>
             <b>${escapeHtml(it.nombre)}</b>
-            ${it.esLibre ? ' <span class="pill p-ambar">No registrado</span>' : ''}
+            ${it.esLibre ? ' <span class="pill p-ambar">No registrado</span>' : ''}${pillEditado}
             <small>${dinero(it.precio)} c/u${margenTxt}</small>
           </div>
         </div>
@@ -1085,11 +1093,32 @@ function renderCarrito() {
           <span>${it.cantidad}</span>
           <button onclick="cambiarCantidad(${idx}, 1)" aria-label="Más">+</button>
         </div>
+        ${(admin && !it.esLibre) ? `<button class="btn-sec btn-linea" style="padding:8px 12px;" onclick="editarPrecioArticulo(${idx})">✏️ Precio</button>` : ''}
         <button class="btn-quitar" onclick="quitarDelCarrito(${idx})">Quitar</button>
       </div>
     </div>`;
   }).join('');
   actualizarBarra();
+}
+// ✏️ Precio de contado editable por pieza — solo admin. Se conserva el precio de lista para mostrar cuánto
+// se movió y para dejar constancia en la cotización guardada (precioLista / precioEditado).
+function editarPrecioArticulo(idx) {
+  if (!esAdmin()) { mostrarToast('🔒 Solo un administrador puede cambiar el precio'); return; }
+  const it = carrito[idx];
+  if (!it || it.esLibre) return;
+  const lista = it.precioLista > 0 ? it.precioLista : it.precio;
+  const txt = prompt('Precio de contado por pieza\n' + it.nombre + '\nPrecio de lista: ' + dinero(lista), String(it.precio));
+  if (txt === null) return;
+  const nuevo = Math.round(parseFloat(String(txt).replace(/[$,\s]/g, '')) * 100) / 100;
+  if (!isFinite(nuevo) || nuevo <= 0) return alert('Escribe un precio válido, mayor a 0.');
+  if (Math.abs(nuevo - lista) < 0.005) {
+    it.precio = lista; delete it.precioLista; it.precioEditado = false;
+  } else {
+    if (nuevo < lista * 0.7 && !confirm('El precio queda ' + Math.round((1 - nuevo / lista) * 100) + '% por debajo de la lista (' + dinero(lista) + '). ¿Continuar?')) return;
+    it.precioLista = lista; it.precio = nuevo; it.precioEditado = true;
+  }
+  renderCarrito();
+  recalcularTodo();
 }
 function cambiarCantidad(idx, delta) {
   const it = carrito[idx];
@@ -1200,7 +1229,7 @@ function recalcularTodo() {
   let planes = calcularCreditoConPeriodicidad(saldo, periodicidadActual);
   // Planes personalizados: se combinan con los estándar, igual que
   // _actualizarPlanesCot() en escritorio (mismo orden, misma progresividad).
-  if (modoAvanzado && planesCustom.length > 0) {
+  if (planesCustomActivos().length > 0) {
     planes = planes.concat(calcularPlanesCustom(saldo, periodicidadActual)).sort((a, b) => a.meses - b.meses);
   }
   if (planes.length === 0) {
@@ -1240,6 +1269,7 @@ async function siguienteFolio() {
 async function generarCotizacionMovil() {
   if (carrito.length === 0) return alert('Agrega al menos un artículo.');
   if (carrito.some(it => it.esLibre) && !esAdmin()) return alert('Solo un administrador puede cotizar productos no registrados en el catálogo.');
+  if (carrito.some(it => it.precioEditado) && !esAdmin()) return alert('Solo un administrador puede cotizar con un precio distinto al de lista.');
   if (!navigator.onLine) return alert('Sin conexión a internet. La cotización se guarda directo en el sistema, así que necesitas señal para generarla.');
   const btn = document.getElementById('btnGenerar');
   mostrarCarga('Generando cotización…');
@@ -1265,12 +1295,13 @@ async function generarCotizacionMovil() {
         esLibre: !!it.esLibre
       };
       if (modoAvanzado && it.esLibre) { a.costo = it.costo || 0; a.margen = it.margen || 0; }
+      if (it.precioEditado && it.precioLista > 0) { a.precioLista = it.precioLista; a.precioEditado = true; }
       // La foto NUNCA se sube junto con la cotización a Firestore (mismo
       // criterio que escritorio): se guarda aparte, solo en este celular.
       if (it._imagenLocal) imagenesLocalesPendientes.push({ index, base64: it._imagenLocal });
       return a;
     });
-    const customPlanesGuardar = (modoAvanzado ? planesCustom : []).map(p => ({ meses: p.meses, tasa: p.tasa }));
+    const customPlanesGuardar = planesCustomActivos().map(p => ({ meses: p.meses, tasa: p.tasa }));
 
     const cot = {
       id, folio,
@@ -1309,7 +1340,7 @@ async function generarCotizacionMovil() {
     });
 
     let planesFinales = calcularCreditoConPeriodicidad(saldo, periodicidadActual);
-    if (modoAvanzado && planesCustom.length > 0) {
+    if (planesCustomActivos().length > 0) {
       planesFinales = planesFinales.concat(calcularPlanesCustom(saldo, periodicidadActual)).sort((a, b) => a.meses - b.meses);
     }
     ultimaCotizacionGenerada = { cot, planes: planesFinales };
