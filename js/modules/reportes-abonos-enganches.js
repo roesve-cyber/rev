@@ -351,7 +351,8 @@ window.renderReporteAbonEnganches = function() {
 
         <div style="display:flex; gap:12px; margin-bottom:20px; flex-wrap:wrap; align-items:center;">
             ${esAdminActual ? `<button onclick="exportarReporteAbonEnganches()" style="padding:12px 20px; background:#3b82f6; color:white; border:none; border-radius:7px; cursor:pointer; font-weight:bold; font-size:13px;">📥 Descargar CSV</button>
-            <button onclick="generarDocumentoReporteAbonEnganches()" style="padding:12px 20px; background:#8b5cf6; color:white; border:none; border-radius:7px; cursor:pointer; font-weight:bold; font-size:13px;">📄 Generar PDF/Imagen</button>` : ''}
+            <button onclick="generarDocumentoReporteAbonEnganches()" style="padding:12px 20px; background:#8b5cf6; color:white; border:none; border-radius:7px; cursor:pointer; font-weight:bold; font-size:13px;">📄 Generar PDF/Imagen</button>
+            <button onclick="exportarImagenAbonosCelular()" style="padding:12px 20px; background:#0f766e; color:white; border:none; border-radius:7px; cursor:pointer; font-weight:bold; font-size:13px;">📱 Imagen para celular</button>` : ''}
         </div>
     `;
 
@@ -706,3 +707,214 @@ window.generarDocumentoReporteAbonEnganches = function() {
         alert('El servicio de documentos no está disponible. Intenta recargar la página.');
     }
 };
+
+// ============================================================================
+// 📱 IMAGEN PARA CELULAR — abonos/enganches recibidos en un periodo (y en una caja)
+// Usa EXACTAMENTE el mismo listado y los mismos filtros que el reporte en pantalla
+// (Desde, Hasta, Cliente, Estatus, Tipo, Ubicación/caja, Orden). Una columna de 720 px
+// con letra grande para que se lea completa en el celular. Si son muchos movimientos se
+// parte en varias imágenes (cada una trae periodo y caja, y su propio subtotal).
+// ============================================================================
+const _ABON_IMG_POR_PAGINA = 8;
+
+function _abonImgEsc(x) {
+    return String(x ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' }[ch]));
+}
+function _abonImgMoney(v) {
+    return new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' }).format(Number(v) || 0);
+}
+function _abonImgFechaISO(iso) {
+    const m = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+    return m ? `${m[3]}/${m[2]}/${m[1]}` : '';
+}
+function _abonImgProducto(m) {
+    const arts = Array.isArray(m.articulos) ? m.articulos.filter(a => a && a.nombre) : [];
+    if (!arts.length) return 'Sin detalle de producto';
+    const a = arts[0];
+    let t = Number(a.cantidad || 1) > 1 ? `${a.nombre} x${a.cantidad}` : String(a.nombre);
+    if (t.length > 62) t = t.slice(0, 59) + '…';
+    return arts.length > 1 ? `${t}  +${arts.length - 1} más` : t;
+}
+function _abonImgEstiloTipo(m) {
+    const t = String(m.tipoMovimiento || '').toLowerCase();
+    if (t.includes('enganche')) return { color: '#d97706', fondo: '#fef3c7', texto: '#92400e', nombre: m.tipoMovimiento };
+    if (t.includes('apartado')) return { color: '#2563eb', fondo: '#dbeafe', texto: '#1e40af', nombre: m.tipoMovimiento };
+    return { color: '#059669', fondo: '#d1fae5', texto: '#047857', nombre: m.tipoMovimiento || 'Abono' };
+}
+
+// Devuelve un arreglo de HTML (uno por imagen). f = { desde, hasta, caja, tipo, estatus, cliente, ahora }
+function _abonImgPaginas(listado, f) {
+    const E = _abonImgEsc, M = _abonImgMoney;
+    const total = listado.reduce((s, m) => s + (Number(m.monto) || 0), 0);
+    const paginas = [];
+    for (let i = 0; i < listado.length; i += _ABON_IMG_POR_PAGINA) paginas.push(listado.slice(i, i + _ABON_IMG_POR_PAGINA));
+    const n = paginas.length;
+
+    const periodo = (f.desde || f.hasta)
+        ? `${f.desde ? 'Del ' + _abonImgFechaISO(f.desde) : 'Hasta'}${f.desde && f.hasta ? ' al ' : (f.hasta ? ' ' : '')}${f.hasta ? _abonImgFechaISO(f.hasta) : ''}`
+        : 'Todo el historial';
+    const chips = [];
+    if (f.tipo) chips.push(`Tipo: ${f.tipo}`);
+    if (f.estatus) chips.push(`Estatus: ${f.estatus}`);
+    if (f.cliente) chips.push(`Cliente: ${f.cliente}`);
+    const chipsHtml = chips.length ? `<div style="margin-top:12px;display:flex;flex-wrap:wrap;gap:10px;">${chips.map(c => `<span style="background:#e2e8f0;color:#334155;border-radius:999px;padding:6px 16px;font-size:22px;font-weight:700;">${E(c)}</span>`).join('')}</div>` : '';
+
+    // Subtotales por caja (solo si no se filtró una caja y hay más de una)
+    const porCaja = new Map();
+    listado.forEach(m => {
+        const k = m.cuentaRecepcion || 'Sin ubicación';
+        const x = porCaja.get(k) || { n: 0, monto: 0 };
+        x.n++; x.monto += Number(m.monto) || 0; porCaja.set(k, x);
+    });
+    const cajasHtml = (!f.caja && porCaja.size > 1) ? `
+        <div style="margin-top:22px;border-top:2px dashed #cbd5e1;padding-top:16px;">
+            ${[...porCaja.entries()].sort((a, b) => b[1].monto - a[1].monto).map(([k, x]) => `
+            <div style="display:flex;justify-content:space-between;gap:12px;font-size:26px;padding:5px 0;">
+                <span style="font-weight:700;">${E(k)} <span style="color:#64748b;font-weight:600;font-size:22px;">(${x.n})</span></span>
+                <span style="font-weight:900;">${M(x.monto)}</span>
+            </div>`).join('')}
+        </div>` : '';
+
+    const cabecera = (idx) => `
+        <div style="background:linear-gradient(135deg,#059669,#047857);color:#fff;padding:26px 30px;display:flex;align-items:center;gap:22px;">
+            <img src="img/Logo.png" style="height:64px;width:160px;object-fit:contain;background:#fff;border-radius:12px;padding:6px;" alt="">
+            <div style="flex:1;">
+                <div style="font-size:38px;font-weight:900;line-height:1.1;">Abonos recibidos</div>
+                <div style="font-size:24px;color:#d1fae5;margin-top:4px;">${n > 1 ? `Parte ${idx + 1} de ${n}` : 'Reporte de cobranza'}</div>
+            </div>
+        </div>
+        <div style="background:#fff;padding:22px 30px;border-bottom:1px solid #e2e8f0;">
+            <div style="font-size:30px;font-weight:900;color:#0f172a;">${E(periodo)}</div>
+            <div style="font-size:28px;font-weight:800;color:#047857;margin-top:6px;">${f.caja ? E(f.caja) : 'Todas las cajas'}</div>
+            ${chipsHtml}
+        </div>`;
+
+    const resumenGlobal = `
+        <div style="background:#fff;margin:22px 28px;border-radius:20px;padding:26px 28px;box-shadow:0 2px 8px rgba(15,23,42,.10);">
+            <div style="font-size:24px;font-weight:800;color:#64748b;letter-spacing:.5px;">TOTAL COBRADO</div>
+            <div style="font-size:66px;font-weight:900;color:#047857;line-height:1.1;margin-top:4px;">${M(total)}</div>
+            <div style="font-size:26px;font-weight:700;color:#475569;margin-top:6px;">${listado.length} ${listado.length === 1 ? 'movimiento' : 'movimientos'}</div>
+            ${cajasHtml}
+        </div>`;
+
+    const tarjeta = (m) => {
+        const t = _abonImgEstiloTipo(m);
+        return `
+        <div style="background:#fff;border-radius:18px;border-left:12px solid ${t.color};padding:20px 24px;margin:0 28px 16px;box-shadow:0 2px 8px rgba(15,23,42,.10);">
+            <div style="display:flex;justify-content:space-between;align-items:baseline;gap:16px;">
+                <div style="font-size:26px;font-weight:800;color:#475569;">${E(m.fechaAbono)}</div>
+                <div style="font-size:42px;font-weight:900;color:${t.texto};">${M(m.monto)}</div>
+            </div>
+            <div style="font-size:31px;font-weight:800;color:#0f172a;margin-top:6px;line-height:1.2;">${E(m.cliente || '—')}</div>
+            <div style="font-size:26px;color:#334155;margin-top:6px;line-height:1.25;">${E(_abonImgProducto(m))}</div>
+            <div style="margin-top:14px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
+                <span style="background:${t.fondo};color:${t.texto};border-radius:999px;padding:6px 16px;font-size:22px;font-weight:800;">${E(t.nombre)}</span>
+                ${f.caja ? '' : `<span style="background:#f1f5f9;color:#334155;border-radius:999px;padding:6px 16px;font-size:22px;font-weight:700;">${E(m.cuentaRecepcion || '—')}</span>`}
+                <span style="font-size:21px;color:#94a3b8;">Ref. ${E(m.folio)}</span>
+            </div>
+        </div>`;
+    };
+
+    return paginas.map((lote, idx) => {
+        const subtotal = lote.reduce((s, m) => s + (Number(m.monto) || 0), 0);
+        const ultima = idx === n - 1;
+        return `
+        <div style="width:720px;background:#f1f5f9;font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0f172a;box-sizing:border-box;padding-bottom:6px;">
+            ${cabecera(idx)}
+            ${idx === 0 ? resumenGlobal : '<div style="height:22px;"></div>'}
+            ${lote.map(tarjeta).join('')}
+            ${n > 1 && !ultima ? `<div style="margin:6px 28px 16px;text-align:right;font-size:26px;font-weight:800;color:#475569;">Suma de esta parte: ${M(subtotal)}</div>` : ''}
+            ${ultima ? `<div style="background:#047857;color:#fff;margin:8px 28px 18px;border-radius:18px;padding:20px 26px;display:flex;justify-content:space-between;align-items:baseline;gap:12px;">
+                <span style="font-size:28px;font-weight:800;">${n > 1 ? 'TOTAL DEL REPORTE' : 'TOTAL'}</span><span style="font-size:46px;font-weight:900;">${M(total)}</span></div>` : ''}
+            <div style="text-align:center;font-size:20px;color:#94a3b8;padding:6px 0 14px;">Generado el ${E(f.ahora)}</div>
+        </div>`;
+    });
+}
+
+function _abonImgCargarHtml2Canvas() {
+    return new Promise((resolve, reject) => {
+        if (typeof html2canvas !== 'undefined') return resolve();
+        const sc = document.createElement('script');
+        sc.src = new URL('js/vendor/html2canvas.min.js', document.baseURI).href;
+        sc.onload = () => resolve();
+        sc.onerror = () => reject(new Error('No se pudo cargar html2canvas'));
+        document.head.appendChild(sc);
+    });
+}
+
+window.exportarImagenAbonosCelular = async function () {
+    // 🛡️ Mismo candado que los demás exportes del reporte.
+    if (typeof window.esAdmin === 'function' && !window.esAdmin()) { alert('No autorizado.'); return; }
+    const filtroDesde = document.getElementById('abonDesde')?.value || '';
+    const filtroHasta = document.getElementById('abonHasta')?.value || '';
+    const filtroEstatus = document.getElementById('abonEstatus')?.value || '';
+    const filtroTipo = document.getElementById('abonTipo')?.value || '';
+    const filtroUbicacion = document.getElementById('abonUbicacion')?.value || '';
+    const ordenFlujo = document.getElementById('abonOrden')?.value || 'desc';
+    const clienteSel = window._abonClienteSeleccionado || null;
+    const listado = _obtenerListadoReporteAbonEnganches(filtroDesde, filtroHasta, filtroEstatus, filtroUbicacion, filtroTipo, ordenFlujo, clienteSel?.id ?? '');
+    if (!listado.length) { alert('No hay movimientos con los filtros actuales.'); return; }
+    if (window._abonImgGenerando) return;
+    window._abonImgGenerando = true;
+
+    const aviso = document.createElement('div');
+    aviso.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,.75);z-index:100000;display:flex;align-items:center;justify-content:center;color:#fff;font:700 18px sans-serif;';
+    aviso.textContent = 'Generando imagen…';
+    document.body.appendChild(aviso);
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;left:-10000px;top:0;width:720px;';
+    document.body.appendChild(host);
+    try {
+        await _abonImgCargarHtml2Canvas();
+        const ahora = new Date();
+        const paginas = _abonImgPaginas(listado, {
+            desde: filtroDesde, hasta: filtroHasta, caja: filtroUbicacion, tipo: filtroTipo, estatus: filtroEstatus,
+            cliente: clienteSel?.nombre || '', ahora: ahora.toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short' })
+        });
+        const blobs = [];
+        for (const html of paginas) {
+            host.innerHTML = html;
+            const nodo = host.firstElementChild;
+            await Promise.all([...nodo.querySelectorAll('img')].map(im => im.complete ? null : new Promise(r => { im.onload = im.onerror = r; })));
+            const canvas = await html2canvas(nodo, { scale: 2, backgroundColor: '#f1f5f9', useCORS: true });
+            blobs.push(await new Promise(r => canvas.toBlob(r, 'image/png')));
+        }
+        const base = 'Abonos_' + (filtroDesde || 'inicio') + '_a_' + (filtroHasta || 'hoy') + (filtroUbicacion ? '_' + filtroUbicacion.replace(/[^\p{L}\p{N}]+/gu, '_').replace(/^_+|_+$/g, '') : '');
+        _abonImgMostrar(blobs, base);
+    } catch (e) {
+        console.error('Imagen de abonos:', e);
+        alert('No se pudo generar la imagen: ' + (e && e.message ? e.message : e));
+    } finally {
+        host.remove(); aviso.remove(); window._abonImgGenerando = false;
+    }
+};
+
+function _abonImgMostrar(blobs, base) {
+    document.querySelector('[data-modal="abon-img"]')?.remove();
+    const urls = blobs.map(b => URL.createObjectURL(b));
+    const archivos = blobs.map((b, i) => new File([b], `${base}${blobs.length > 1 ? '_' + (i + 1) : ''}.png`, { type: 'image/png' }));
+    const puedeCompartir = !!(navigator.canShare && navigator.canShare({ files: archivos }));
+    const m = document.createElement('div');
+    m.setAttribute('data-modal', 'abon-img');
+    m.style.cssText = 'position:fixed;inset:0;background:#0f172a;z-index:100001;overflow-y:auto;-webkit-overflow-scrolling:touch;';
+    m.innerHTML = `
+        <div style="position:sticky;top:0;z-index:2;background:#0f172a;padding:10px;display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+            ${puedeCompartir ? '<button id="abonImgShare" style="padding:12px 18px;background:#25d366;color:#fff;border:none;border-radius:10px;font-weight:800;font-size:15px;">📤 Compartir</button>' : ''}
+            <button id="abonImgDown" style="padding:12px 18px;background:#3b82f6;color:#fff;border:none;border-radius:10px;font-weight:800;font-size:15px;">⬇️ Descargar${blobs.length > 1 ? ' (' + blobs.length + ')' : ''}</button>
+            <button id="abonImgClose" style="padding:12px 18px;background:#475569;color:#fff;border:none;border-radius:10px;font-weight:800;font-size:15px;">✕ Cerrar</button>
+        </div>
+        <div style="max-width:760px;margin:0 auto;padding:0 8px 24px;">
+            ${urls.map((u, i) => `<img src="${u}" alt="Parte ${i + 1}" style="display:block;width:100%;height:auto;margin:0 0 12px;border-radius:10px;">`).join('')}
+        </div>`;
+    document.body.appendChild(m);
+    const cerrar = () => { urls.forEach(u => URL.revokeObjectURL(u)); m.remove(); };
+    m.querySelector('#abonImgClose').onclick = cerrar;
+    m.querySelector('#abonImgDown').onclick = () => {
+        archivos.forEach((f, i) => setTimeout(() => {
+            const a = document.createElement('a'); a.href = urls[i]; a.download = f.name;
+            document.body.appendChild(a); a.click(); a.remove();
+        }, i * 400));
+    };
+    const sh = m.querySelector('#abonImgShare');
+    if (sh) sh.onclick = () => navigator.share({ files: archivos, title: 'Abonos recibidos' }).catch(() => {});
+}
